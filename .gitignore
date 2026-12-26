@@ -1,0 +1,11 @@
+/target
+*.exe
+/settings.json
+/kimi_pet_rs.log*
+/kimi_code_key.txt
+/hit.mp3
+/pet.ico
+/shortcut.ico
+/_*.txt
+/_*.png
+/selftest_shots/

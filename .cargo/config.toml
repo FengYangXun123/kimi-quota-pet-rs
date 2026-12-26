@@ -1,0 +1,2 @@
+# Project-level Cargo config. Build target stays in default ./target so clones build cleanly anywhere.
+# Local scripts (build.sh / build.ps1) set CARGO_TARGET_DIR for this machine's D: layout.

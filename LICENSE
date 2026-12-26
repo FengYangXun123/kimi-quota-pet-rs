@@ -1,0 +1,39 @@
+MIT License
+
+Copyright (c) 2026 VKmich16 (original DSH balance pet, https://github.com/VKmich16/VK-1)
+Copyright (c) 2026 SymeZhao (Kimi-Quota-Pet, https://github.com/SymeZhao/Kimi-Quota-Pet)
+Copyright (c) 2026 Kimi-Quota-Pet contributors
+Copyright (c) 2026 kimi-quota-pet-rs contributors (Rust rewrite)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+---
+
+Scope note (素材说明 / Artwork scope)
+
+* Code (all .rs files, Cargo.toml, build scripts) is licensed under the MIT license above,
+  with upstream notices from VK-1 and Kimi-Quota-Pet preserved. In this Rust rewrite the UI and
+  accounting state machine were re-implemented from scratch in Rust while preserving upstream
+  display semantics and geometry.
+* Character artwork (assets/std/*.png, assets/micro/*.png, pet.ico, and any generated preview
+  renders in docs/images/) is original material created by the upstream project author
+  (Kimi-Quota-Pet) and is NOT covered by the MIT code license above. Redistribution or reuse of
+  the artwork is subject to the upstream author's terms; please confirm with the upstream author
+  before redistributing or repurposing it.
+* hit.mp3 is taken from VK-1 (MIT license, credited above).
