@@ -67,7 +67,7 @@ pub fn run_offline_selftest(exe_dir: &PathBuf, out_dir: &PathBuf) -> (bool, Stri
             return (fail(format!("blueball sequence {key} frame/ms mismatch"), &mut lines), lines.join("\n"));
         }
         for (i, bytes) in seq.frames.iter().enumerate() {
-            let Ok(img) = gp::Image::from_png_bytes(bytes) else {
+            let Ok(img) = Image::from_png_bytes(bytes) else {
                 return (fail(format!("blueball sequence {key} frame {i} decode failed"), &mut lines), lines.join("\n"));
             };
             if img.width() != 192 || img.height() != 192 {
