@@ -1,5 +1,7 @@
 #![windows_subsystem = "windows"]
 
+mod ball;
+mod ball_assets;
 mod creds;
 mod gp;
 mod http;
@@ -78,6 +80,16 @@ fn main() {
     }
 
     unsafe {
+        let cn = util::wide("KimiQuotaPetRsMain");
+        let tt = util::wide("Kimi Quota Pet (Rust)");
+        if let Ok(existing) = FindWindowW(PCWSTR(cn.as_ptr()), PCWSTR(tt.as_ptr())) {
+            if existing.0 as usize != 0 {
+                std::process::exit(0);
+            }
+        }
+    }
+
+    unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 
@@ -85,7 +97,7 @@ fn main() {
         GetModuleHandleW(None).map(|m| HINSTANCE(m.0)).unwrap_or_default()
     };
 
-    let pet_box = pet::Pet::allocate(exe_dir);
+    let pet_box = pet::Pet::allocate(exe_dir.clone());
     let raw = Box::into_raw(pet_box);
 
     let class_name = util::wide("KimiQuotaPetRsMain");
@@ -129,10 +141,14 @@ fn main() {
         }
     };
 
-    unsafe {
+    let want_companion = unsafe {
         let p = &mut *raw;
         p.hwnd = hwnd;
         p.setup_after_create();
+        p.store.settings.companion
+    };
+    if want_companion {
+        let _ = pet::create_companion_window(exe_dir.clone());
     }
 
     unsafe {

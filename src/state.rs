@@ -36,6 +36,16 @@ pub struct Settings {
     pub night: bool,
     pub night_in: u32,
     pub night_out: u32,
+    pub ball: bool,
+    pub ball_px: i32,
+    pub ball_badge: bool,
+    pub ball_auto_state: bool,
+    pub ball_pos_x: Option<i32>,
+    pub ball_pos_y: Option<i32>,
+    pub companion: bool,
+    pub companion_px: i32,
+    pub companion_pos_x: Option<i32>,
+    pub companion_pos_y: Option<i32>,
 }
 
 impl Default for Settings {
@@ -58,6 +68,16 @@ impl Default for Settings {
             night: true,
             night_in: default_night_in(),
             night_out: default_night_out(),
+            ball: false,
+            ball_px: 150,
+            ball_badge: true,
+            ball_auto_state: true,
+            ball_pos_x: None,
+            ball_pos_y: None,
+            companion: false,
+            companion_px: 130,
+            companion_pos_x: None,
+            companion_pos_y: None,
         }
     }
 }
@@ -71,6 +91,8 @@ impl Settings {
         if self.corner != "left" && self.corner != "right" && self.corner != "free" {
             self.corner = "right".into();
         }
+        self.ball_px = self.ball_px.clamp(80, 360);
+        self.companion_px = self.companion_px.clamp(80, 360);
     }
 }
 
@@ -164,4 +186,15 @@ pub fn set_autostart(enable: bool) -> Result<(), String> {
         let _ = RegCloseKey(hkey);
         result
     }
+}
+
+pub fn update_companion_saved(dir: &Path, px: i32, x: i32, y: i32, open_flag: Option<bool>) {
+    let mut st = SettingsStore::load(dir);
+    st.settings.companion_px = px.clamp(80, 360);
+    st.settings.companion_pos_x = Some(x);
+    st.settings.companion_pos_y = Some(y);
+    if let Some(f) = open_flag {
+        st.settings.companion = f;
+    }
+    st.save();
 }

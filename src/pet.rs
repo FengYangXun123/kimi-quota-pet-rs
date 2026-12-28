@@ -1,8 +1,8 @@
 use core::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::core::{PCSTR, PCWSTR};
@@ -16,8 +16,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::quota::{round4, FetchFailure, Reading};
 use crate::render::*;
 use crate::sound::SoundPool;
-use crate::state::{is_autostart, set_autostart, Settings, SettingsStore};
-use crate::{gp, quota, util};
+use crate::state::{is_autostart, set_autostart, update_companion_saved, Settings, SettingsStore};
+use crate::ball::BallCache;
+use crate::{ball, gp, quota, util};
 
 pub const WM_TRAY_MSG: u32 = WM_APP + 20;
 pub const WM_POLL_MSG: u32 = WM_APP + 21;
@@ -45,6 +46,33 @@ const CMD_SOUND_TOGGLE: u32 = 2401;
 const CMD_VOL_BASE: u32 = 2410;
 const CMD_AUTOSTART: u32 = 2501;
 const CMD_QUIT: u32 = 2999;
+const CMD_ROLE_BALL: u32 = 2003;
+const CMD_COMPANION_TOGGLE: u32 = 2004;
+const CMD_BALL_BADGE: u32 = 2005;
+const CMD_BALL_AUTO: u32 = 2006;
+const CMD_BALL_PLAY: u32 = 2007;
+const CMD_HIDE_COMPANION: u32 = 2008;
+
+const BALL_PRESETS: [i32; 3] = [120, 150, 190];
+const WM_COMPANION_CLOSE: u32 = WM_APP + 30;
+const WM_BALL_TRIGGER: u32 = WM_APP + 31;
+
+static COMPANION_HWND: AtomicUsize = AtomicUsize::new(0);
+static SHARED_QUOTA_SEQ: AtomicU64 = AtomicU64::new(0);
+static SHARED_QUOTA: std::sync::OnceLock<Mutex<Option<(Reading, bool)>>> = std::sync::OnceLock::new();
+
+fn shared_quota_cell() -> &'static Mutex<Option<(Reading, bool)>> {
+    SHARED_QUOTA.get_or_init(|| Mutex::new(None))
+}
+
+pub fn is_companion_open() -> bool {
+    COMPANION_HWND.load(Ordering::Relaxed) != 0
+}
+
+fn companion_hwnd_opt() -> Option<HWND> {
+    let h = COMPANION_HWND.load(Ordering::Relaxed);
+    if h == 0 { None } else { Some(HWND(h as *mut c_void)) }
+}
 
 pub struct HitFx {
     t: f64,
@@ -163,10 +191,31 @@ pub struct Pet {
     pub tray_icon: HICON,
     pub tray_added: bool,
     pub cleaned: bool,
+
+    pub is_companion: bool,
+    pub ball_cache: BallCache,
+    pub ball_cur_key: String,
+    pub ball_frame: usize,
+    pub ball_acc: f64,
+    pub ball_oneshot: bool,
+    pub ball_bob_clock: f64,
+    pub last_dbl_at: f64,
+    pub pending_click_at: Option<Instant>,
+    pub click_times: Vec<Instant>,
+    pub last_shared_seq: u64,
+    pub last_done_pulse: u64,
 }
 
 impl Pet {
     pub fn allocate(exe_dir: PathBuf) -> Box<Pet> {
+        Self::allocate_with(exe_dir, false)
+    }
+
+    pub fn allocate_companion(exe_dir: PathBuf) -> Box<Pet> {
+        Self::allocate_with(exe_dir, true)
+    }
+
+    fn allocate_with(exe_dir: PathBuf, is_companion: bool) -> Box<Pet> {
         let mut store = SettingsStore::load(&exe_dir);
         store.settings.normalize();
         let assets = Assets::load(&exe_dir);
@@ -190,11 +239,20 @@ impl Pet {
             let _ = GetMonitorInfoW(mon, &mut mi);
             mi.rcWork
         };
-        let start_px = if store.settings.micro { store.settings.micro_px } else { store.settings.px };
-        let is_micro_init = store.settings.micro;
-        let corner = store.settings.corner.as_str();
+        let is_ball_init = is_companion || store.settings.ball;
+        let start_px = if is_companion {
+            store.settings.companion_px
+        } else if store.settings.ball {
+            store.settings.ball_px
+        } else if store.settings.micro {
+            store.settings.micro_px
+        } else {
+            store.settings.px
+        };
+        let is_micro_init = !is_ball_init && store.settings.micro;
+        let corner = if is_ball_init { "free" } else { store.settings.corner.as_str() };
         let init_flip = if is_micro_init { store.settings.micro_flip } else { store.settings.flip };
-        let (sx, sy, msr) = if corner == "left" || corner == "right" {
+        let (mut sx, mut sy, mut msr) = if corner == "left" || corner == "right" {
             let msr_c = corner == "right";
             let mirror_c = msr_c ^ init_flip;
             let lb_c = layout_box(is_micro_init, mirror_c, start_px);
@@ -223,6 +281,24 @@ impl Pet {
             let mid = (mi.rcMonitor.left + mi.rcMonitor.right) / 2;
             (x, y, (x + start_px / 2) > mid)
         };
+
+        if is_companion {
+            let pair = match (store.settings.companion_pos_x, store.settings.companion_pos_y) {
+                (Some(x), Some(y)) => (x, y),
+                _ => (primary_work.right - start_px - 28, primary_work.bottom - start_px - 250),
+            };
+            sx = pair.0;
+            sy = pair.1;
+            msr = true;
+        } else if store.settings.ball {
+            let pair = match (store.settings.ball_pos_x, store.settings.ball_pos_y) {
+                (Some(x), Some(y)) => (x, y),
+                _ => (primary_work.right - start_px - 260, primary_work.bottom - start_px - 40),
+            };
+            sx = pair.0;
+            sy = pair.1;
+            msr = true;
+        }
 
         let (tx, rx) = mpsc::channel::<ReadingEvent>();
         let ctrl = Arc::new(PollControl {
@@ -287,11 +363,35 @@ impl Pet {
             tray_icon,
             tray_added: false,
             cleaned: false,
+            is_companion,
+            ball_cache: BallCache::new(),
+            ball_cur_key: "idle".to_string(),
+            ball_frame: 0,
+            ball_acc: 0.0,
+            ball_oneshot: false,
+            ball_bob_clock: 0.0,
+            last_dbl_at: 0.0,
+            pending_click_at: None,
+            click_times: Vec::new(),
+            last_shared_seq: 0,
+            last_done_pulse: ball::done_pulse(),
         })
     }
 
+    fn is_ball(&self) -> bool {
+        self.is_companion || self.store.settings.ball
+    }
+
     fn cur_px(&self) -> i32 {
-        if self.store.settings.micro { self.store.settings.micro_px } else { self.store.settings.px }
+        if self.is_companion {
+            self.store.settings.companion_px
+        } else if self.store.settings.ball {
+            self.store.settings.ball_px
+        } else if self.store.settings.micro {
+            self.store.settings.micro_px
+        } else {
+            self.store.settings.px
+        }
     }
 
     fn flip_extra(&self) -> bool {
@@ -310,17 +410,18 @@ impl Pet {
         self.recompute_lb();
         self.ensure_surface();
         self.position_window(true);
-        self.add_tray();
-        apply_app_theme(self.store.settings.dark);
-        self.start_worker();
+        if !self.is_companion {
+            self.add_tray();
+            apply_app_theme(self.store.settings.dark);
+            self.start_worker();
+        }
+        ball::start_activity_monitor();
         self.render_and_push();
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             SetTimer(Some(self.hwnd), TIMER_ID, 16, None);
         }
-        self.store.settings.pos_x = Some(self.sprite_x);
-        self.store.settings.pos_y = Some(self.sprite_y);
-        self.store.save();
+        self.persist_pos();
     }
 
     fn start_worker(&mut self) {
@@ -363,8 +464,16 @@ impl Pet {
     }
 
     fn recompute_lb(&mut self) {
-        let mirror = self.compute_mirror();
-        self.lb = layout_box(self.store.settings.micro, mirror, self.cur_px());
+        if self.is_ball() {
+            let px = self.cur_px();
+            let bh = ball::ball_badge_height(px, self.store.settings.ball_badge);
+            let ml = 8;
+            let mt = 8;
+            self.lb = LayoutBox { ml, mt, cw: ml + px + 8, ch: mt + px + bh + 6 };
+        } else {
+            let mirror = self.compute_mirror();
+            self.lb = layout_box(self.store.settings.micro, mirror, self.cur_px());
+        }
     }
 
     fn ensure_surface(&mut self) {
@@ -460,6 +569,10 @@ impl Pet {
     }
 
     pub fn render_and_push(&mut self) {
+        if self.is_ball() {
+            self.render_ball();
+            return;
+        }
         let px = self.cur_px();
         let ensure_res = if self.store.settings.micro {
             self.assets.micro_set.ensure(px)
@@ -476,6 +589,12 @@ impl Pet {
                 render_frame(&g, &self.assets, &view, &self.lb);
                 g.flush();
             }
+        }
+        self.present_dib();
+    }
+
+    fn present_dib(&mut self) {
+        unsafe {
             let dst = POINT { x: self.sprite_x - self.lb.ml, y: self.sprite_y - self.lb.mt };
             let sz = SIZE { cx: self.lb.cw, cy: self.lb.ch };
             let src = POINT { x: 0, y: 0 };
@@ -493,6 +612,85 @@ impl Pet {
                 ULW_ALPHA,
             );
         }
+    }
+
+    fn ball_base_key(&self) -> &'static str {
+        let low = self.reading.as_ref().map(|r| r.low_quota()).unwrap_or(false);
+        let auto = self.store.settings.ball_auto_state;
+        ball::base_anim_key(self.stale, low, ball::kimi_busy(), auto)
+    }
+
+    fn switch_ball_seq(&mut self, key: &str, oneshot: bool) {
+        self.ball_cache.ensure(key);
+        self.ball_cur_key = key.to_string();
+        self.ball_frame = 0;
+        self.ball_acc = 0.0;
+        self.ball_oneshot = oneshot;
+        self.last_key.clear();
+    }
+
+    fn ensure_ball_playback(&mut self) {
+        if self.ball_oneshot {
+            self.ball_cache.ensure(&self.ball_cur_key);
+            return;
+        }
+        let target = self.ball_base_key();
+        if self.ball_cur_key != target || self.ball_cache.key != target {
+            self.switch_ball_seq(target, false);
+        }
+    }
+
+    fn ball_trigger(&mut self, key: &str) {
+        self.switch_ball_seq(key, true);
+        self.set_timer_interval(16);
+    }
+
+    fn ball_bob_offset(&self) -> f32 {
+        if self.is_ball() && self.ball_cur_key == "focus" {
+            let amp = (self.cur_px() as f32 * 0.014).max(1.2);
+            (self.ball_bob_clock * 3.2).sin() as f32 * amp
+        } else {
+            0.0
+        }
+    }
+
+    fn ball_hit_test(&self, cx: i32, cy: i32) -> bool {
+        let px = self.cur_px();
+        let rx = self.lb.ml + px / 2;
+        let ry = self.lb.mt + px / 2;
+        let r = (px as f32 * 0.42) as i32;
+        let dx = cx - rx;
+        let dy = cy - ry;
+        if dx * dx + dy * dy <= r * r {
+            return true;
+        }
+        if self.store.settings.ball_badge && cy >= self.lb.mt + px && cy <= self.lb.ch {
+            let pad = 8;
+            if cx >= self.lb.ml - pad && cx <= self.lb.cw - self.lb.ml + pad {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn render_ball(&mut self) {
+        self.ensure_ball_playback();
+        self.ensure_surface();
+        let px = self.cur_px();
+        let show_badge = self.store.settings.ball_badge;
+        let badge_txt = if show_badge {
+            Some(ball::ball_badge_text(self.reading.as_ref(), self.stale))
+        } else {
+            None
+        };
+        let bob_y = self.ball_bob_offset();
+        unsafe {
+            if let Ok(g) = gp::Graphics::from_hdc(self.hdc_mem) {
+                ball::render_ball_frame(&g, &self.ball_cache.images, self.ball_frame, &self.lb, px, badge_txt.as_deref(), bob_y);
+                g.flush();
+            }
+        }
+        self.present_dib();
     }
 
     fn current_mood(&self) -> usize {
@@ -599,7 +797,8 @@ impl Pet {
     }
 
     fn is_animating(&self) -> bool {
-        !self.hits.is_empty()
+        self.is_ball()
+            || !self.hits.is_empty()
             || !self.floaters.is_empty()
             || self.demo_left > 0
             || self.pending > 1e-6
@@ -624,6 +823,7 @@ impl Pet {
         self.last_tick = now_inst;
 
         let events: Vec<ReadingEvent> = self.rx.try_iter().collect();
+        let had_events = !events.is_empty();
         for ev in events {
             match ev.res {
                 Ok(r) => self.apply_reading(r, ev.snap),
@@ -644,11 +844,73 @@ impl Pet {
             }
         }
 
+        if !self.is_companion {
+            if had_events || (self.reading.is_some() && SHARED_QUOTA_SEQ.load(Ordering::Relaxed) == 0) {
+                if let Ok(mut g) = shared_quota_cell().lock() {
+                    *g = Some((self.reading.clone(), self.stale));
+                }
+                SHARED_QUOTA_SEQ.fetch_add(1, Ordering::Relaxed);
+            }
+        } else {
+            let seq = SHARED_QUOTA_SEQ.load(Ordering::Relaxed);
+            if seq != self.last_shared_seq {
+                self.last_shared_seq = seq;
+                if let Ok(g) = shared_quota_cell().lock() {
+                    if let Some((r, st)) = g.as_ref() {
+                        self.reading = Some(r.clone());
+                        self.p5h_rem_cached = r.p5h_rem_pct;
+                        self.stale = *st;
+                        self.last_key.clear();
+                    }
+                }
+            }
+        }
+
         if self.last_cfg_check.elapsed().as_secs_f64() >= 1.0 {
             self.last_cfg_check = Instant::now();
             let prev = self.store.settings.clone();
             if self.store.reload_if_changed().is_some() {
                 self.apply_settings_change(&prev, false);
+            }
+            if !self.is_companion {
+                self.sync_companion_setting();
+            }
+        }
+
+        if self.is_ball() {
+            self.ball_bob_clock += dt;
+            self.ensure_ball_playback();
+            let len = self.ball_cache.len().max(1);
+            let fps = self.ball_cache.fps;
+            if self.ball_oneshot {
+                if ball::step_once(&mut self.ball_frame, &mut self.ball_acc, dt, fps, len) {
+                    self.ball_oneshot = false;
+                    self.ensure_ball_playback();
+                }
+            } else {
+                ball::step_loop(&mut self.ball_frame, &mut self.ball_acc, dt, fps, len);
+            }
+
+            let pulse = ball::done_pulse();
+            if pulse != self.last_done_pulse {
+                self.last_done_pulse = pulse;
+                if self.store.settings.ball_auto_state && !self.ball_oneshot {
+                    self.ball_trigger("double_click");
+                }
+            }
+
+            if let Some(at) = self.pending_click_at {
+                if at.elapsed().as_secs_f64() >= 0.22 {
+                    self.pending_click_at = None;
+                    let now_i = Instant::now();
+                    self.click_times.retain(|t| now_i.duration_since(*t).as_secs_f64() < 0.85);
+                    if self.click_times.len() >= 3 {
+                        self.click_times.clear();
+                        self.ball_trigger("angry");
+                    } else {
+                        self.ball_trigger("click");
+                    }
+                }
             }
         }
 
@@ -703,18 +965,31 @@ impl Pet {
             }
         }
 
-        let mood = self.current_mood();
-        let key = format!(
-            "{}|{}|{}|{}|{:.2}|{:.1}|{}|{}",
-            mood,
-            self.stale,
-            if self.store.settings.micro { 1 } else { 0 },
-            if self.compute_mirror() { 1 } else { 0 },
-            self.base_drawn - self.demo_offset,
-            self.p5h_used_pct_view_key(),
-            (util::now_unix() / 60.0).floor() as i64,
-            (self.reset5h_cached.map(|t| ((t - util::now_unix()) / 60.0).round() as i64).unwrap_or(-1))
-        );
+        let mood = if self.is_ball() { 99 } else { self.current_mood() };
+        let key = if self.is_ball() {
+            format!(
+                "ball|{}|{}|{}|{}|{}|{}|{}",
+                self.ball_cur_key,
+                self.ball_frame,
+                self.cur_px(),
+                if self.store.settings.ball_badge { 1 } else { 0 },
+                self.stale as u8,
+                (self.ball_bob_offset() * 10.0).round() as i32,
+                ball::ball_badge_text(self.reading.as_ref(), self.stale)
+            )
+        } else {
+            format!(
+                "{}|{}|{}|{}|{:.2}|{:.1}|{}|{}",
+                mood,
+                self.stale,
+                if self.store.settings.micro { 1 } else { 0 },
+                if self.compute_mirror() { 1 } else { 0 },
+                self.base_drawn - self.demo_offset,
+                self.p5h_used_pct_view_key(),
+                (util::now_unix() / 60.0).floor() as i64,
+                (self.reset5h_cached.map(|t| ((t - util::now_unix()) / 60.0).round() as i64).unwrap_or(-1))
+            )
+        };
         let mut dirty = key != self.last_key || mood != self.last_mood;
         self.last_key = key;
         self.last_mood = mood;
@@ -752,6 +1027,9 @@ impl Pet {
         self.cue_gap = 0.2;
         self.shake_energy = 1.0;
         self.sound.play_hit(self.store.settings.volume);
+        if self.is_ball() && !self.ball_oneshot {
+            self.ball_trigger("angry");
+        }
     }
 
     fn apply_reading(&mut self, r: Reading, mut snap: bool) {
@@ -792,6 +1070,18 @@ impl Pet {
     }
 
     fn persist_pos(&mut self) {
+        if self.is_companion {
+            self.store.settings.companion_pos_x = Some(self.sprite_x);
+            self.store.settings.companion_pos_y = Some(self.sprite_y);
+            update_companion_saved(&self.exe_dir, self.store.settings.companion_px, self.sprite_x, self.sprite_y, None);
+            return;
+        }
+        if self.store.settings.ball {
+            self.store.settings.ball_pos_x = Some(self.sprite_x);
+            self.store.settings.ball_pos_y = Some(self.sprite_y);
+            self.store.save();
+            return;
+        }
         if self.store.settings.micro {
             self.store.settings.micro_pos_x = Some(self.sprite_x);
             self.store.settings.micro_pos_y = Some(self.sprite_y);
@@ -838,25 +1128,38 @@ impl Pet {
         self.render_and_push();
     }
 
-    fn set_micro(&mut self, micro: bool) {
-        if self.store.settings.micro == micro {
+    fn set_main_role(&mut self, role: u8) {
+        if self.is_companion {
+            return;
+        }
+        let new_ball = role == 2;
+        let new_micro = role == 1;
+        if self.store.settings.ball == new_ball && self.store.settings.micro == new_micro {
             return;
         }
         self.persist_pos();
-        self.store.settings.micro = micro;
+        self.store.settings.ball = new_ball;
+        self.store.settings.micro = new_micro;
+        self.ball_oneshot = false;
         self.snapping = false;
         self.recompute_lb();
-        let corner = self.store.settings.corner.clone();
-        if corner == "left" || corner == "right" {
-            let wa = Self::primary_work_area();
-            self.mirror_side_right = corner == "right";
-            self.recompute_lb();
-            let wx = if corner == "left" { wa.left + 8 } else { wa.right - self.lb.cw - 8 };
-            let wy = wa.bottom - self.lb.ch;
-            self.sprite_x = wx + self.lb.ml;
-            self.sprite_y = wy + self.lb.mt;
+        if new_ball {
+            let pair = match (self.store.settings.ball_pos_x, self.store.settings.ball_pos_y) {
+                (Some(x), Some(y)) => (x, y),
+                _ => {
+                    let wa = Self::primary_work_area();
+                    let px = self.cur_px();
+                    (wa.right - px - 300, wa.bottom - px - 50)
+                }
+            };
+            self.sprite_x = pair.0;
+            self.sprite_y = pair.1;
+        } else if self.store.settings.corner == "left" || self.store.settings.corner == "right" {
+            self.snap_to_corner_now();
+            self.store.save();
+            return;
         } else {
-            let saved = if micro {
+            let saved = if new_micro {
                 (self.store.settings.micro_pos_x, self.store.settings.micro_pos_y)
             } else {
                 (self.store.settings.pos_x, self.store.settings.pos_y)
@@ -869,15 +1172,21 @@ impl Pet {
         self.recompute_lb();
         self.ensure_surface();
         self.position_window(true);
+        self.last_key.clear();
         self.render_and_push();
-        self.persist_pos();
+        self.store.save();
     }
+
 
     fn set_size_px(&mut self, px: i32) {
         let old_px = self.cur_px();
         let bottom = self.sprite_y + old_px;
         let cx = self.sprite_x + old_px / 2;
-        if self.store.settings.micro {
+        if self.is_companion {
+            self.store.settings.companion_px = px.clamp(80, 360);
+        } else if self.store.settings.ball {
+            self.store.settings.ball_px = px.clamp(80, 360);
+        } else if self.store.settings.micro {
             self.store.settings.micro_px = px.clamp(60, 800);
         } else {
             self.store.settings.px = px.clamp(80, 1024);
@@ -903,7 +1212,30 @@ impl Pet {
         if s.dark != prev.dark {
             apply_app_theme(s.dark);
         }
+        if self.is_companion {
+            self.store.settings.companion_px = s.companion_px;
+            self.store.settings.ball_badge = s.ball_badge;
+            self.store.settings.ball_auto_state = s.ball_auto_state;
+            self.recompute_lb();
+            self.ensure_surface();
+            self.position_window(true);
+            self.render_and_push();
+            return;
+        }
         self.ctrl.poll_ms.store(s.poll_ms, Ordering::Relaxed);
+        if s.ball != prev.ball {
+            self.set_main_role(if s.ball { 2 } else if s.micro { 1 } else { 0 });
+            return;
+        }
+        if s.ball {
+            if s.ball_px != prev.ball_px || s.ball_badge != prev.ball_badge {
+                self.recompute_lb();
+                self.ensure_surface();
+                self.position_window(true);
+            }
+            self.render_and_push();
+            return;
+        }
         let pos_changed = s.px != prev.px
             || s.micro_px != prev.micro_px
             || s.micro != prev.micro
@@ -959,6 +1291,10 @@ impl Pet {
     }
 
     fn show_menu(&mut self) {
+        if self.is_companion {
+            self.show_companion_menu();
+            return;
+        }
         unsafe {
             let root = CreatePopupMenu().unwrap_or_default();
             let s = &self.store.settings;
@@ -982,15 +1318,30 @@ impl Pet {
             self.sep(root);
 
             let mode = CreatePopupMenu().unwrap_or_default();
-            self.menu_item(mode, CMD_MODE_STD, "Standard（举牌读数）", !s.micro, true);
-            self.menu_item(mode, CMD_MODE_MICRO, "Micro（坐姿笔记本，纯立绘）", s.micro, true);
-            self.menu_popup(root, mode, "模式", true);
+            let is_b = self.is_ball();
+            self.menu_item(mode, CMD_MODE_STD, "Standard（立绘举牌读数）", !is_b && !s.micro, true);
+            self.menu_item(mode, CMD_MODE_MICRO, "Micro（坐姿笔记本立绘）", !is_b && s.micro, true);
+            self.menu_item(mode, CMD_ROLE_BALL, "Kimi 蓝球（官方帧动画）", is_b, true);
+            self.menu_popup(root, mode, "角色 / 模式", true);
+
+            let bp = CreatePopupMenu().unwrap_or_default();
+            self.menu_item(bp, CMD_COMPANION_TOGGLE, "同屏陪伴蓝球（立绘 + 蓝球同框）", is_companion_open(), true);
+            self.menu_item(bp, CMD_BALL_BADGE, "蓝球下方显示额度小标签", s.ball_badge, true);
+            self.menu_item(bp, CMD_BALL_AUTO, "联动 Kimi Code（干活眯眼 / 完成小动作）", s.ball_auto_state, true);
+            self.sep(bp);
+            self.menu_item(bp, CMD_BALL_PLAY, "让蓝球做一个互动动作", false, is_companion_open() || is_b);
+            self.menu_popup(root, bp, "蓝球与陪伴", true);
 
             let sz = CreatePopupMenu().unwrap_or_default();
-            let presets = if s.micro { &MICRO_PRESETS[..] } else { &STD_PRESETS[..] };
+            let is_b = self.is_ball();
+            let presets: &[i32] = if is_b { &BALL_PRESETS } else if s.micro { &MICRO_PRESETS } else { &STD_PRESETS };
             let cur_px = self.cur_px();
             for (i, p) in presets.iter().enumerate() {
-                let label = format!("{}  ({} px)", ["Piccolo", "Medio", "Grande"][i], p);
+                let label = if is_b {
+                    format!("{} px", p)
+                } else {
+                    format!("{}  ({} px)", ["Piccolo", "Medio", "Grande"][i], p)
+                };
                 self.menu_item(sz, CMD_SIZE_BASE + i as u32, &label, cur_px == *p, true);
             }
             self.sep(sz);
@@ -1002,7 +1353,7 @@ impl Pet {
             self.menu_item(pos, CMD_CORNER_RIGHT, "右下角（停靠主显示器）", s.corner == "right", true);
             self.menu_item(pos, CMD_CORNER_FREE, "不吸附（自由位置，重启保持）", s.corner == "free", true);
             self.sep(pos);
-            self.menu_item(pos, CMD_FLIP, "翻转立绘", self.flip_extra(), true);
+            self.menu_item(pos, CMD_FLIP, "翻转立绘", self.flip_extra() && !self.is_ball(), !self.is_ball());
             self.menu_popup(root, pos, "位置", true);
 
             let app = CreatePopupMenu().unwrap_or_default();
@@ -1084,7 +1435,9 @@ impl Pet {
                 self.ctrl.want_snap.store(true, Ordering::Relaxed);
                 self.ctrl.kick.store(true, Ordering::Relaxed);
             }
-            CMD_TEST_ONE => self.demo_steps(1),
+            CMD_TEST_ONE => {
+                if self.is_ball() { self.ball_trigger("angry"); } else { self.demo_steps(1); }
+            }
             1010..=1013 => {
                 let steps = [5u32, 10, 20, 50][(id - CMD_DEMO_BASE) as usize];
                 self.demo_steps(steps);
@@ -1100,16 +1453,50 @@ impl Pet {
                     }
                 }
             }
-            CMD_MODE_STD => self.set_micro(false),
-            CMD_MODE_MICRO => self.set_micro(true),
+            CMD_MODE_STD => self.set_main_role(0),
+            CMD_MODE_MICRO => self.set_main_role(1),
+            CMD_ROLE_BALL => self.set_main_role(2),
+            CMD_COMPANION_TOGGLE => {
+                let next = !is_companion_open();
+                self.store.settings.companion = next;
+                self.store.save();
+                self.sync_companion_setting();
+            }
+            CMD_BALL_BADGE => {
+                self.store.settings.ball_badge = !self.store.settings.ball_badge;
+                self.recompute_lb();
+                self.ensure_surface();
+                self.position_window(true);
+                self.render_and_push();
+                self.store.save();
+            }
+            CMD_BALL_AUTO => {
+                self.store.settings.ball_auto_state = !self.store.settings.ball_auto_state;
+                self.last_key.clear();
+                self.store.save();
+            }
+            CMD_BALL_PLAY => {
+                if self.is_ball() {
+                    self.ball_trigger("click");
+                } else if let Some(h) = companion_hwnd_opt() {
+                    unsafe { let _ = PostMessageW(Some(h), WM_BALL_TRIGGER, WPARAM(0), LPARAM(0)); }
+                }
+            }
+            CMD_HIDE_COMPANION => {
+                if self.is_companion {
+                    self.close_companion_only();
+                    return;
+                }
+            }
             2101..=2103 => {
                 let i = (id - CMD_SIZE_BASE) as usize;
-                let presets = if self.store.settings.micro { &MICRO_PRESETS } else { &STD_PRESETS };
+                let presets: &[i32] = if self.is_ball() { &BALL_PRESETS } else if self.store.settings.micro { &MICRO_PRESETS } else { &STD_PRESETS };
                 self.set_size_px(presets[i]);
             }
             CMD_SIZE_CUSTOM => {
                 let cur = self.cur_px().to_string();
-                if let Some(s) = ask_input(self.hwnd, "自定义尺寸", "立绘边长（像素，80–1024）", &cur) {
+                let prompt_txt = if self.is_ball() { "蓝球边长（像素，80–360）" } else { "立绘边长（像素，80–1024）" };
+                if let Some(s) = ask_input(self.hwnd, "自定义尺寸", prompt_txt, &cur) {
                     if let Ok(v) = s.trim().parse::<i32>() {
                         self.set_size_px(v);
                     }
@@ -1158,6 +1545,83 @@ impl Pet {
         if self.worker_started {
             self.set_timer_interval(16);
             self.tick();
+        }
+    }
+
+    fn sync_companion_setting(&mut self) {
+        if self.is_companion {
+            return;
+        }
+        let want = self.store.settings.companion;
+        let open = is_companion_open();
+        if want && !open {
+            let _ = create_companion_window(self.exe_dir.clone());
+        } else if !want && open {
+            if let Some(h) = companion_hwnd_opt() {
+                unsafe { let _ = PostMessageW(Some(h), WM_COMPANION_CLOSE, WPARAM(0), LPARAM(0)); }
+            }
+        }
+    }
+
+    fn show_companion_menu(&mut self) {
+        unsafe {
+            let root = CreatePopupMenu().unwrap_or_default();
+            self.menu_item(root, CMD_BALL_PLAY, "做一个互动动作", false, true);
+            self.menu_item(root, CMD_BALL_BADGE, "显示蓝球额度小标签", self.store.settings.ball_badge, true);
+            self.sep(root);
+            let sz = CreatePopupMenu().unwrap_or_default();
+            let cur = self.cur_px();
+            for (i, p) in BALL_PRESETS.iter().enumerate() {
+                self.menu_item(sz, CMD_SIZE_BASE + i as u32, &format!("{} px", p), cur == *p, true);
+            }
+            self.menu_item(sz, CMD_SIZE_CUSTOM, "自定义尺寸…", false, true);
+            self.menu_popup(root, sz, "尺寸", true);
+            self.sep(root);
+            self.menu_item(root, CMD_HIDE_COMPANION, "隐藏这只陪伴蓝球", false, true);
+            self.menu_item(root, CMD_QUIT, "退出全部桌宠（含立绘）", false, true);
+            let mut pt = POINT { x: 0, y: 0 };
+            let _ = GetCursorPos(&mut pt);
+            let _ = SetForegroundWindow(self.hwnd);
+            let cmd = TrackPopupMenu(
+                root,
+                TRACK_POPUP_MENU_FLAGS(TPM_RIGHTBUTTON.0 | TPM_RETURNCMD.0 | TPM_NOANIMATION.0),
+                pt.x, pt.y, None, self.hwnd, None,
+            );
+            let _ = PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+            let _ = DestroyMenu(root);
+            let id = cmd.0 as u32;
+            if id != 0 {
+                self.on_menu_command(id);
+            }
+        }
+    }
+
+    fn close_companion_only(&mut self) {
+        if self.cleaned {
+            return;
+        }
+        self.cleaned = true;
+        self.persist_pos();
+        update_companion_saved(
+            &self.exe_dir,
+            self.store.settings.companion_px,
+            self.sprite_x,
+            self.sprite_y,
+            Some(false),
+        );
+        COMPANION_HWND.store(0, Ordering::Relaxed);
+        self.ball_cache.images.clear();
+        unsafe {
+            if self.hdc_mem.0 as usize != 0 {
+                let _ = DeleteDC(self.hdc_mem);
+                self.hdc_mem = HDC::default();
+            }
+            if self.hbmp_mem.0 as usize != 0 {
+                let _ = DeleteObject(HGDIOBJ(self.hbmp_mem.0));
+                self.hbmp_mem = HBITMAP::default();
+            }
+            let _ = KillTimer(Some(self.hwnd), TIMER_ID);
+            let _ = DestroyWindow(self.hwnd);
         }
     }
 
@@ -1231,7 +1695,12 @@ impl Pet {
                     y: ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32,
                 };
                 unsafe { let _ = ScreenToClient(self.hwnd, &mut pt); }
-                if self.drag || hit_test_pixel(&self.assets, &self.build_view(), &self.lb, pt.x, pt.y) {
+                let inside = if self.is_ball() {
+                    self.ball_hit_test(pt.x, pt.y)
+                } else {
+                    hit_test_pixel(&self.assets, &self.build_view(), &self.lb, pt.x, pt.y)
+                };
+                if self.drag || inside {
                     Some(LRESULT(HTCLIENT as isize))
                 } else {
                     Some(LRESULT(HTTRANSPARENT as isize))
@@ -1268,7 +1737,7 @@ impl Pet {
                         self.sprite_x = self.drag_pos0.0 + dx;
                         self.sprite_y = self.drag_pos0.1 + dy;
                         // Auto mirror across monitor mid-line while moving (only when snapped corners).
-                        if self.store.settings.corner != "free" {
+                        if self.store.settings.corner != "free" && !self.is_companion && !self.is_ball() {
                             let mon = unsafe { MonitorFromPoint(POINT { x: self.sprite_x + self.cur_px() / 2, y: self.sprite_y + self.cur_px() / 2 }, MONITOR_DEFAULTTONEAREST) };
                             let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
                             unsafe { let _ = GetMonitorInfoW(mon, &mut mi); }
@@ -1284,9 +1753,10 @@ impl Pet {
             }
             WM_LBUTTONUP => {
                 if self.drag {
+                    let was_click = !self.drag_moved;
                     self.drag = false;
                     unsafe { let _ = ReleaseCapture(); }
-                    if self.store.settings.corner != "free" && self.drag_moved {
+                    if self.store.settings.corner != "free" && self.drag_moved && !self.is_companion && !self.is_ball() {
                         // Decide side from where she was dropped on this monitor.
                         let wa = Self::monitor_work_at(self.sprite_x + self.cur_px() / 2, self.sprite_y + self.cur_px() / 2);
                         let cx = self.sprite_x + self.cur_px() / 2;
@@ -1300,6 +1770,31 @@ impl Pet {
                         self.position_window(true);
                         self.persist_pos();
                     }
+                    if self.is_ball() && was_click && (util::now_unix() - self.last_dbl_at) >= 0.35 {
+                        self.click_times.push(Instant::now());
+                        self.pending_click_at = Some(Instant::now());
+                    }
+                }
+                Some(LRESULT(0))
+            }
+            WM_LBUTTONDBLCLK => {
+                if self.is_ball() {
+                    self.pending_click_at = None;
+                    self.last_dbl_at = util::now_unix();
+                    self.ball_trigger("double_click");
+                    self.render_and_push();
+                }
+                Some(LRESULT(0))
+            }
+            WM_COMPANION_CLOSE => {
+                if self.is_companion {
+                    self.close_companion_only();
+                }
+                Some(LRESULT(0))
+            }
+            WM_BALL_TRIGGER => {
+                if self.is_ball() {
+                    self.ball_trigger("double_click");
                 }
                 Some(LRESULT(0))
             }
@@ -1333,7 +1828,7 @@ impl Pet {
             WM_TRAY_MSG => {
                 let lp = lparam.0 as u32;
                 if lp == WM_LBUTTONDBLCLK {
-                    self.demo_steps(1);
+                    if self.is_ball() { self.ball_trigger("click"); } else { self.demo_steps(1); }
                     self.tick();
                 } else if lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU {
                     self.show_menu();
@@ -1341,11 +1836,21 @@ impl Pet {
                 Some(LRESULT(0))
             }
             WM_CLOSE => {
-                self.shutdown();
+                if self.is_companion {
+                    self.close_companion_only();
+                } else {
+                    self.shutdown();
+                }
                 Some(LRESULT(0))
             }
             WM_DESTROY => {
-                unsafe { PostQuitMessage(0); }
+                if self.is_companion {
+                    if COMPANION_HWND.load(Ordering::Relaxed) == self.hwnd.0 as usize {
+                        COMPANION_HWND.store(0, Ordering::Relaxed);
+                    }
+                } else {
+                    unsafe { PostQuitMessage(0); }
+                }
                 Some(LRESULT(0))
             }
             _ => None,
@@ -1370,6 +1875,49 @@ impl Drop for Pet {
 }
 
 
+
+pub fn create_companion_window(exe_dir: PathBuf) -> Option<HWND> {
+    if is_companion_open() {
+        return companion_hwnd_opt();
+    }
+    let hinst: HINSTANCE = unsafe {
+        GetModuleHandleW(None).map(|m| HINSTANCE(m.0)).unwrap_or_default()
+    };
+    let pet_box = Pet::allocate_companion(exe_dir);
+    let raw: *mut Pet = Box::into_raw(pet_box);
+    let class_name = util::wide("KimiQuotaPetRsMain");
+    let title = util::wide("Kimi Blue Ball Companion");
+    let ex_style = WINDOW_EX_STYLE(WS_EX_LAYERED.0 | WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0);
+    let hwnd_res = unsafe {
+        CreateWindowExW(
+            ex_style,
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            WS_POPUP,
+            0,
+            0,
+            300,
+            300,
+            None,
+            None,
+            Some(hinst),
+            Some(raw as *const c_void),
+        )
+    };
+    match hwnd_res {
+        Ok(hwnd) => {
+            COMPANION_HWND.store(hwnd.0 as usize, Ordering::Relaxed);
+            unsafe {
+                (*raw).setup_after_create();
+            }
+            Some(hwnd)
+        }
+        Err(e) => {
+            util::log(&format!("create companion window failed: {}", e.message()));
+            None
+        }
+    }
+}
 
 pub unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_NCCREATE {

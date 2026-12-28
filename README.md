@@ -140,3 +140,10 @@ cargo test
 
 - **Rust source code**: MIT License — see [LICENSE](LICENSE). Upstream MIT notices are preserved.
 - **Character artwork (`assets/` PNGs, `pet.ico`) and `hit.mp3`**: Character artwork is original project material created by the upstream author and is **not covered by the MIT code license**; redistribution/reuse is subject to the upstream author's terms. `hit.mp3` is derived from VK-1 (MIT).
+
+## Fork additions: official Kimi blue ball role & companion window
+
+- Right-click -> "Role / Mode" (`角色 / 模式`) switches between `Standard`, `Micro`, and the official Kimi blue ball. Original gauge, monthly used/remaining values, and 5h ring behavior are unchanged.
+- "Blue ball & Companion" (`蓝球与陪伴`) -> "同屏陪伴蓝球" shows the blue ball alongside the girl on screen. Both roles share a single `/usages` poll loop.
+- The blue ball has an optional compact quota badge, offline/low-quota color variants, Kimi Code busy/turn-finished state reactions via the read-only local server API (no hooks modified), click/double-click/triple-click interactions, and a single-instance guard for the primary window.
+
