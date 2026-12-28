@@ -289,21 +289,21 @@ impl Pet {
                     let default_pair = (primary_work.right - start_px - 320, primary_work.bottom - start_px - 20);
                     let cn = util::wide("KimiQuotaPetRsMain");
                     let ct = util::wide("Kimi Quota Pet (Rust)");
-                    if let Ok(mh) = FindWindowW(PCWSTR(cn.as_ptr()), PCWSTR(ct.as_ptr())) {
-                        let mut mr = RECT::default();
-                        if GetWindowRect(mh, &mut mr).is_ok() {
-                            let cw = start_px + 16;
-                            let bh = ball::ball_badge_height(start_px, store.settings.ball_badge);
-                            let ch = 8 + start_px + bh + 6;
-                            let wx = mr.left - cw - 20;
-                            let wy = mr.bottom - ch;
-                            (wx + 8, wy + 8)
-                        } else {
-                            default_pair
+                    let mut found_pair = None;
+                    unsafe {
+                        if let Ok(mh) = FindWindowW(PCWSTR(cn.as_ptr()), PCWSTR(ct.as_ptr())) {
+                            let mut mr = RECT::default();
+                            if GetWindowRect(mh, &mut mr).is_ok() {
+                                let cw = start_px + 16;
+                                let bh = ball::ball_badge_height(start_px, store.settings.ball_badge);
+                                let ch = 8 + start_px + bh + 6;
+                                let wx = mr.left - cw - 20;
+                                let wy = mr.bottom - ch;
+                                found_pair = Some((wx + 8, wy + 8));
+                            }
                         }
-                    } else {
-                        default_pair
                     }
+                    found_pair.unwrap_or(default_pair)
                 }
             };
             sx = pair.0;
