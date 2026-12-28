@@ -1,0 +1,39 @@
+name: build-windows
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Build release executable
+        run: cargo build --release --locked
+
+      - name: Package executable and launcher
+        shell: pwsh
+        run: |
+          $stage = New-Item -ItemType Directory -Path dist_stage -Force
+          Copy-Item target/release/kimi-quota-pet.exe $stage
+          Copy-Item LICENSE, README.zh-CN.md $stage
+          Copy-Item *.vbs $stage
+          $hash = (Get-FileHash (Join-Path $stage 'kimi-quota-pet.exe') -Algorithm SHA256).Hash.ToLower()
+          "$hash  kimi-quota-pet.exe" | Out-File -Encoding utf8 (Join-Path $stage 'SHA256SUMS.txt')
+          Compress-Archive -Path "$stage\*" -DestinationPath kimi-quota-pet-win-x64.zip -Force
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kimi-quota-pet-win-x64
+          path: kimi-quota-pet-win-x64.zip
+          retention-days: 14
