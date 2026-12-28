@@ -25,6 +25,10 @@ pub fn alpha_mul(c: u32, k: f32) -> u32 {
     ((a.round() as u32) << 24) | (c & 0x00FFFFFF)
 }
 
+fn blend_premul_channel(a: u8, b: u8, t: f32) -> u8 {
+    (a as f32 * (1.0 - t) + b as f32 * t).round() as u8
+}
+
 static GP_TOKEN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 
 pub fn startup() -> Result<(), String> {
@@ -116,6 +120,63 @@ impl Image {
             g.set_quality();
             g.draw_image_rect(self, 0.0, 0.0, w as f32, h as f32);
             g.flush();
+        }
+        Result::Ok(dst)
+    }
+
+    pub fn blend_premultiplied(&self, other: &Image, t: f32) -> Result<Image, String> {
+        let w = self.width();
+        let h = self.height();
+        if w != other.width() || h != other.height() {
+            return Err("blend image size mismatch".into());
+        }
+        let t = t.clamp(0.0, 1.0);
+        let dst = Image::new_canvas(w, h)?;
+        unsafe {
+            let rect = windows::Win32::Graphics::GdiPlus::Rect {
+                X: 0,
+                Y: 0,
+                Width: w,
+                Height: h,
+            };
+            let mut adata = BitmapData::default();
+            let mut bdata = BitmapData::default();
+            let mut ddata = BitmapData::default();
+            let sa = GdipBitmapLockBits(self.ptr, &rect, 1, PIXEL_FORMAT_PARGB, &mut adata);
+            if sa.0 != 0 {
+                return Err(format!("LockBits read A failed status={}", sa.0));
+            }
+            let sb = GdipBitmapLockBits(other.ptr, &rect, 1, PIXEL_FORMAT_PARGB, &mut bdata);
+            if sb.0 != 0 {
+                let _ = GdipBitmapUnlockBits(self.ptr, &mut adata);
+                return Err(format!("LockBits read B failed status={}", sb.0));
+            }
+            let sd = GdipBitmapLockBits(dst.ptr, &rect, 2, PIXEL_FORMAT_PARGB, &mut ddata);
+            if sd.0 != 0 {
+                let _ = GdipBitmapUnlockBits(other.ptr, &mut bdata);
+                let _ = GdipBitmapUnlockBits(self.ptr, &mut adata);
+                return Err(format!("LockBits write failed status={}", sd.0));
+            }
+            let ap = adata.Scan0 as *const u8;
+            let bp = bdata.Scan0 as *const u8;
+            let dp = ddata.Scan0 as *mut u8;
+            let astride = adata.Stride as isize;
+            let bstride = bdata.Stride as isize;
+            let dstride = ddata.Stride as isize;
+            for y in 0..h as usize {
+                let ar = ap.offset(astride * y as isize);
+                let br = bp.offset(bstride * y as isize);
+                let dr = dp.offset(dstride * y as isize);
+                for x in 0..(w as usize * 4) {
+                    *dr.add(x) = blend_premul_channel(*ar.add(x), *br.add(x), t);
+                }
+            }
+            let ud = GdipBitmapUnlockBits(dst.ptr, &mut ddata);
+            let ub = GdipBitmapUnlockBits(other.ptr, &mut bdata);
+            let ua = GdipBitmapUnlockBits(self.ptr, &mut adata);
+            if ud.0 != 0 || ub.0 != 0 || ua.0 != 0 {
+                return Err(format!("UnlockBits failed: dst={}, B={}, A={}", ud.0, ub.0, ua.0));
+            }
         }
         Result::Ok(dst)
     }
@@ -627,5 +688,17 @@ pub fn measure_text(g: &Graphics, text: &str, font: &Font, fmt: &StringFormat) -
         let layout = RectF { X: 0.0, Y: 0.0, Width: 10000.0, Height: 10000.0 };
         let _ = GdipMeasureString(g.g, PCWSTR(w.as_ptr()), -1, font.ptr, &layout, fmt.ptr, &mut bb, ptr::null_mut(), ptr::null_mut());
         (bb.Width, bb.Height)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn premultiplied_blend_keeps_opaque_alpha() {
+        assert_eq!(blend_premul_channel(255, 255, 0.5), 255);
+        assert_eq!(blend_premul_channel(32, 224, 0.5), 128);
+        assert_eq!(blend_premul_channel(0, 0, 0.5), 0);
     }
 }

@@ -83,6 +83,10 @@ pub fn step_frames_ms(
     if *frame >= total_frames {
         *frame = if loop_mode { 0 } else { total_frames - 1 };
     }
+    if ms.is_empty() {
+        *acc_ms = 0.0;
+        return StepResult { changed: false, finished: !loop_mode };
+    }
     *acc_ms += dt_s.clamp(0.0, 0.25) * 1000.0;
     let mut res = StepResult::default();
     let mut guard = 0;
@@ -128,6 +132,8 @@ impl Default for JellySpring {
 impl JellySpring {
     pub fn impulse(&mut self, vy_imp: f32, lean_imp: f32) {
         self.vy += vy_imp;
+        // Counter-stretch horizontally so an impulse preserves apparent area.
+        self.vx -= vy_imp;
         self.vlean += lean_imp;
     }
 
@@ -139,9 +145,9 @@ impl JellySpring {
         let steps = ((dt / (1.0 / 240.0)).ceil() as usize).clamp(1, 32);
         let h = (dt / steps as f64) as f32;
         let w = 25.0f32;
-        let z = 0.36f32;
+        let z = 0.44f32;
         let wl = 20.0f32;
-        let zl = 0.45f32;
+        let zl = 0.52f32;
         for _ in 0..steps {
             let ax = w * w * (target_sx - self.sx) - 2.0 * z * w * self.vx;
             let ay = w * w * (target_sy - self.sy) - 2.0 * z * w * self.vy;
@@ -153,8 +159,16 @@ impl JellySpring {
             self.vlean += al * h;
             self.lean += self.vlean * h;
         }
-        self.sx = self.sx.clamp(0.68, 1.38);
-        self.sy = self.sy.clamp(0.68, 1.38);
+        let clamped_sx = self.sx.clamp(0.68, 1.38);
+        let clamped_sy = self.sy.clamp(0.68, 1.38);
+        if clamped_sx != self.sx {
+            self.vx = 0.0;
+        }
+        if clamped_sy != self.sy {
+            self.vy = 0.0;
+        }
+        self.sx = clamped_sx;
+        self.sy = clamped_sy;
         self.lean = self.lean.clamp(-0.30, 0.30);
         if !self.sx.is_finite() || !self.sy.is_finite() {
             self.sx = 1.0;
@@ -279,7 +293,7 @@ fn draw_sparkle(g: &Graphics, cx: f32, cy: f32, r: f32, alpha: f32) {
     g.fill_ellipse(argb(a, 255, 252, 228), cx - r * 0.34, cy - r * 0.34, r * 0.68, r * 0.68);
 }
 
-fn draw_bubble(g: &Graphics, lb: &LayoutBox, px: i32, text: &str, alpha: f32) {
+fn draw_bubble(g: &Graphics, lb: &LayoutBox, px: i32, text: &str, alpha: f32, ball_top: f32) {
     let a = alpha.clamp(0.0, 1.0);
     if a < 0.02 || text.is_empty() {
         return;
@@ -300,7 +314,7 @@ fn draw_bubble(g: &Graphics, lb: &LayoutBox, px: i32, text: &str, alpha: f32) {
     let font = Font::new(&fam, em, true);
     let pw = (tw + 20.0).clamp(bh, max_pw);
     let x = (lb.cw as f32 - pw) / 2.0;
-    let y_b = lb.mt as f32 - 9.0;
+    let y_b = (ball_top - 9.0).max(1.0);
     let y = (y_b - bh).max(1.0);
     let pill = GpPath::pill(x, y, pw, bh);
     g.fill_path(argb((232.0 * a) as u8, 24, 52, 96), &pill);
@@ -345,15 +359,24 @@ pub fn render_ball_scene(
         PointF { X: x0, Y: bottom },
     ];
     if fade_k < 0.995 {
-        if let Some(pimgs) = prev {
-            if !pimgs.is_empty() {
+        if let Some(pimgs) = prev.filter(|p| !p.is_empty()) {
+            if !cur.is_empty() {
+                let pim = &pimgs[prev_frame % pimgs.len()];
+                let im = &cur[frame % cur.len()];
+                // Blend premultiplied pixels once; two SourceOver draws would
+                // make opaque overlap areas translucent halfway through.
+                if let Ok(mixed) = pim.blend_premultiplied(im, fade_k) {
+                    g.draw_image_points(&mixed, pts);
+                } else {
+                    g.draw_image_points(im, pts);
+                }
+            } else {
                 let pim = &pimgs[prev_frame % pimgs.len()];
                 g.draw_image_points(pim, pts);
             }
-        }
-        if !cur.is_empty() {
+        } else if !cur.is_empty() {
             let im = &cur[frame % cur.len()];
-            g.draw_image_points_alpha(im, pts, fade_k);
+            g.draw_image_points(im, pts);
         }
     } else if !cur.is_empty() {
         let im = &cur[frame % cur.len()];
@@ -376,7 +399,7 @@ pub fn render_ball_scene(
     }
 
     if let Some((text, a)) = &fx.bubble {
-        draw_bubble(g, lb, px, text, *a);
+        draw_bubble(g, lb, px, text, *a, y_top);
     }
 
     if let Some(text) = badge_text {
@@ -549,6 +572,18 @@ mod tests {
     }
 
     #[test]
+    fn empty_ms_table_does_not_panic() {
+        let mut f = 0usize;
+        let mut acc = 0.0;
+        let looping = step_frames_ms(&mut f, &mut acc, 0.025, &[], 4, true);
+        assert!(!looping.changed);
+        assert!(!looping.finished);
+        let once = step_frames_ms(&mut f, &mut acc, 0.025, &[], 4, false);
+        assert!(!once.changed);
+        assert!(once.finished);
+    }
+
+    #[test]
     fn oneshot_stops_at_last_and_reports_finished() {
         let ms = [50u32, 50, 50];
         let mut f = 0usize;
@@ -583,6 +618,17 @@ mod tests {
         }
         assert!(j.sx >= 0.68 && j.sx <= 1.38);
         assert!(j.sy >= 0.68 && j.sy <= 1.38);
+    }
+
+    #[test]
+    fn jelly_impulse_preserves_apparent_area() {
+        let mut j = JellySpring::default();
+        j.impulse(-8.0, 0.0);
+        for _ in 0..24 {
+            j.update(1.0 / 120.0, 1.0, 1.0, 0.0);
+            let area = j.sx * j.sy;
+            assert!((0.90..=1.10).contains(&area), "area={area}");
+        }
     }
 
     #[test]

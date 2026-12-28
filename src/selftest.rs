@@ -55,6 +55,29 @@ pub fn run_offline_selftest(exe_dir: &PathBuf, out_dir: &PathBuf) -> (bool, Stri
     }
     lines.push("PASS: 8 embedded sprites decode at 1024x1024".into());
 
+    let mut blueball_frames = 0usize;
+    for key in [
+        "idle", "idle_alt", "focus", "click", "double_click", "angry", "idle_red", "idle_gray",
+        "wobble", "hop", "celebrate", "sleepy",
+    ] {
+        let Some(seq) = crate::ball_assets::find_seq(key) else {
+            return (fail(format!("missing blueball sequence {key}"), &mut lines), lines.join("\n"));
+        };
+        if seq.frames.is_empty() || seq.ms.len() != seq.frames.len() {
+            return (fail(format!("blueball sequence {key} frame/ms mismatch"), &mut lines), lines.join("\n"));
+        }
+        for (i, bytes) in seq.frames.iter().enumerate() {
+            let Ok(img) = gp::Image::from_png_bytes(bytes) else {
+                return (fail(format!("blueball sequence {key} frame {i} decode failed"), &mut lines), lines.join("\n"));
+            };
+            if img.width() != 192 || img.height() != 192 {
+                return (fail(format!("blueball sequence {key} frame {i} size {}x{} != 192", img.width(), img.height()), &mut lines), lines.join("\n"));
+            }
+            blueball_frames += 1;
+        }
+    }
+    lines.push(format!("PASS: 12 embedded blueball sequences decode at 192x192 ({blueball_frames} frames)"));
+
     for &mirror in &[false, true] {
         let s = panel_winding_sign(mirror, 40.0, 30.0, 0.33);
         if s != 1.0 {

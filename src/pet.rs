@@ -1071,13 +1071,14 @@ impl Pet {
                 let breath_amp = if busy_now { 0.018 } else { 0.026 };
                 let rate = if busy_now { 4.4 } else { 2.3 };
                 let b = (self.ball_bob_clock * rate).sin() as f32 * breath_amp;
-                (1.0 - b * 0.75, 1.0 + b, 0.0)
+                let sy = 1.0 + b;
+                (sy.recip(), sy, 0.0)
             };
             if self.drag && self.drag_moved {
                 tlean = (self.drag_vel.0 / 1900.0).clamp(-0.24, 0.24) as f32;
                 let st = 1.0 + ((self.drag_vel.1.abs() / 3200.0).clamp(0.0, 0.22) as f32);
                 tsy = tsy * st;
-                tsx = tsx / st.sqrt();
+                tsx = tsx / st;
             }
             self.jelly.update(dt, tsx, tsy, tlean);
 
@@ -1101,7 +1102,11 @@ impl Pet {
             let pulse = ball::done_pulse();
             if pulse != self.last_done_pulse {
                 self.last_done_pulse = pulse;
-                if self.store.settings.ball_auto_state {
+                if self.store.settings.ball_auto_state
+                    && !self.ball_oneshot
+                    && !self.drag
+                    && self.pending_click_at.is_none()
+                {
                     self.ball_trigger("celebrate");
                     if self.store.settings.ball_lively {
                         self.random_bubble(&["搞定！", "完成啦", "好耶"], 2.2);
@@ -1109,7 +1114,7 @@ impl Pet {
                 }
             }
 
-            if busy_now && self.work_bubble_cd <= 0.0 && !self.ball_oneshot && self.store.settings.ball_lively {
+            if busy_now && self.work_bubble_cd <= 0.0 && !self.ball_oneshot && !self.drag && self.pending_click_at.is_none() && self.store.settings.ball_lively {
                 self.work_bubble_cd = 22.0 + (ball::next_rand_u64(&mut self.ball_rng) % 15) as f64;
                 let r = ball::next_rand_u64(&mut self.ball_rng) % 100;
                 if r < 40 {
