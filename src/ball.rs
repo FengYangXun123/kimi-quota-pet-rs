@@ -194,18 +194,18 @@ pub fn pick_auto(seed: &mut u64, busy: bool) -> AutoAction {
     let r = (next_rand_u64(seed) % 100) as u32;
     if busy {
         return match r {
-            0..=44 => AutoAction.Nod,
-            45..=69 => AutoAction.Wobble,
-            70..=94 => AutoAction.Sparkle,
-            _ => AutoAction.Sleepy,
+            0..=44 => AutoAction::Nod,
+            45..=69 => AutoAction::Wobble,
+            70..=94 => AutoAction::Sparkle,
+            _ => AutoAction::Sleepy,
         };
     }
     match r {
-        0..=27 => AutoAction.Wobble,
-        28..=52 => AutoAction.Hop,
-        53..=70 => AutoAction.Sparkle,
-        71..=87 => AutoAction.Sleepy,
-        _ => AutoAction.Nod,
+        0..=27 => AutoAction::Wobble,
+        28..=52 => AutoAction::Hop,
+        53..=70 => AutoAction::Sparkle,
+        71..=87 => AutoAction::Sleepy,
+        _ => AutoAction::Nod,
     }
 }
 
@@ -591,11 +591,11 @@ mod tests {
         let mut seen = [false; 5];
         for _ in 0..200 {
             match pick_auto(&mut seed, false) {
-                AutoAction.Wobble => seen[0] = true,
-                AutoAction.Hop => seen[1] = true,
-                AutoAction.Sleepy => seen[2] = true,
-                AutoAction.Sparkle => seen[3] = true,
-                AutoAction.Nod => seen[4] = true,
+                AutoAction::Wobble => seen[0] = true,
+                AutoAction::Hop => seen[1] = true,
+                AutoAction::Sleepy => seen[2] = true,
+                AutoAction::Sparkle => seen[3] = true,
+                AutoAction::Nod => seen[4] = true,
             }
         }
         assert!(seen.iter().all(|v| *v));

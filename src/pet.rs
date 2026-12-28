@@ -1223,7 +1223,7 @@ impl Pet {
                 self.cur_px(),
                 if self.store.settings.ball_badge { 1 } else { 0 },
                 self.stale as u8,
-                (self.ball_bob_offset() * 10.0).round() as i32,
+                (self.jelly.sy * 10000.0).round() as i32,
                 ball::ball_badge_text(self.reading.as_ref(), self.stale)
             )
         } else {
