@@ -285,7 +285,26 @@ impl Pet {
         if is_companion {
             let pair = match (store.settings.companion_pos_x, store.settings.companion_pos_y) {
                 (Some(x), Some(y)) => (x, y),
-                _ => (primary_work.right - start_px - 28, primary_work.bottom - start_px - 250),
+                _ => {
+                    let default_pair = (primary_work.right - start_px - 320, primary_work.bottom - start_px - 20);
+                    let cn = util::wide("KimiQuotaPetRsMain");
+                    let ct = util::wide("Kimi Quota Pet (Rust)");
+                    if let Ok(mh) = FindWindowW(PCWSTR(cn.as_ptr()), PCWSTR(ct.as_ptr())) {
+                        let mut mr = RECT::default();
+                        if GetWindowRect(mh, &mut mr).is_ok() {
+                            let cw = start_px + 16;
+                            let bh = ball::ball_badge_height(start_px, store.settings.ball_badge);
+                            let ch = 8 + start_px + bh + 6;
+                            let wx = mr.left - cw - 20;
+                            let wy = mr.bottom - ch;
+                            (wx + 8, wy + 8)
+                        } else {
+                            default_pair
+                        }
+                    } else {
+                        default_pair
+                    }
+                }
             };
             sx = pair.0;
             sy = pair.1;
@@ -1133,6 +1152,9 @@ impl Pet {
         if self.store.settings.ball == new_ball && self.store.settings.micro == new_micro {
             return;
         }
+        let old_px = self.cur_px();
+        let old_cx = self.sprite_x + old_px / 2;
+        let old_bottom = self.sprite_y + old_px;
         self.persist_pos();
         self.store.settings.ball = new_ball;
         self.store.settings.micro = new_micro;
@@ -1143,9 +1165,8 @@ impl Pet {
             let pair = match (self.store.settings.ball_pos_x, self.store.settings.ball_pos_y) {
                 (Some(x), Some(y)) => (x, y),
                 _ => {
-                    let wa = Self::primary_work_area();
                     let px = self.cur_px();
-                    (wa.right - px - 300, wa.bottom - px - 50)
+                    (old_cx - px / 2, old_bottom - px)
                 }
             };
             self.sprite_x = pair.0;
