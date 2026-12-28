@@ -584,11 +584,9 @@ impl Pet {
         }
         self.ensure_surface();
         let view = self.build_view();
-        unsafe {
-            if let Ok(g) = gp::Graphics::from_hdc(self.hdc_mem) {
-                render_frame(&g, &self.assets, &view, &self.lb);
-                g.flush();
-            }
+        if let Ok(g) = gp::Graphics::from_hdc(self.hdc_mem) {
+            render_frame(&g, &self.assets, &view, &self.lb);
+            g.flush();
         }
         self.present_dib();
     }
@@ -684,11 +682,9 @@ impl Pet {
             None
         };
         let bob_y = self.ball_bob_offset();
-        unsafe {
-            if let Ok(g) = gp::Graphics::from_hdc(self.hdc_mem) {
-                ball::render_ball_frame(&g, &self.ball_cache.images, self.ball_frame, &self.lb, px, badge_txt.as_deref(), bob_y);
-                g.flush();
-            }
+        if let Ok(g) = gp::Graphics::from_hdc(self.hdc_mem) {
+            ball::render_ball_frame(&g, &self.ball_cache.images, self.ball_frame, &self.lb, px, badge_txt.as_deref(), bob_y);
+            g.flush();
         }
         self.present_dib();
     }
@@ -847,7 +843,7 @@ impl Pet {
         if !self.is_companion {
             if had_events || (self.reading.is_some() && SHARED_QUOTA_SEQ.load(Ordering::Relaxed) == 0) {
                 if let Ok(mut g) = shared_quota_cell().lock() {
-                    *g = Some((self.reading.clone(), self.stale));
+                    *g = self.reading.clone().map(|r| (r, self.stale));
                 }
                 SHARED_QUOTA_SEQ.fetch_add(1, Ordering::Relaxed);
             }

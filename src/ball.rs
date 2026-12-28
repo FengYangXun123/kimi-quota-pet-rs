@@ -147,9 +147,8 @@ pub fn render_ball_frame(
         let fmt = StringFormat::typographic_center();
         let scale = (px as f32 / 150.0).clamp(0.75, 1.3);
         let mut em = (11.5 * scale).max(8.5);
-        let mut tw = 0.0;
         let mut probe_font = Font::new(&fam, em, false);
-        tw = measure_text(g, text, &probe_font, &fmt).0;
+        let mut tw = measure_text(g, text, &probe_font, &fmt).0;
         while em > 8.0 && tw + 16.0 > max_pw {
             em -= 0.8;
             probe_font = Font::new(&fam, em, false);
