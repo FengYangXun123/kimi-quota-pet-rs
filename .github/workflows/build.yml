@@ -6,7 +6,7 @@ on:
     branches: [main]
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -37,3 +37,15 @@ jobs:
           name: kimi-quota-pet-win-x64
           path: kimi-quota-pet-win-x64.zip
           retention-days: 14
+
+      - name: Publish release asset
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "blueball-v1"
+          gh release view $tag 2>$null | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --title "Kimi Quota Pet - Blue Ball Edition" --notes "Built by GitHub Actions from fork source. Includes official Kimi blue ball role, companion window, and single-instance guard."
+          }
+          gh release upload $tag kimi-quota-pet-win-x64.zip --clobber
