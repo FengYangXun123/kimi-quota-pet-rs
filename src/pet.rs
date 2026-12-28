@@ -473,7 +473,8 @@ impl Pet {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             SetTimer(Some(self.hwnd), TIMER_ID, 16, None);
         }
-        self.persist_pos();
+        // Do not persist on startup: it rewrites settings.json (including new
+        // default fields) even when the user did not move or configure anything.
     }
 
     fn start_worker(&mut self) {
