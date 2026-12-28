@@ -52,6 +52,7 @@ const CMD_BALL_BADGE: u32 = 2005;
 const CMD_BALL_AUTO: u32 = 2006;
 const CMD_BALL_PLAY: u32 = 2007;
 const CMD_HIDE_COMPANION: u32 = 2008;
+const CMD_BALL_LIVELY: u32 = 2009;
 
 const BALL_PRESETS: [i32; 3] = [120, 150, 190];
 const WM_COMPANION_CLOSE: u32 = WM_APP + 30;
@@ -194,6 +195,21 @@ pub struct Pet {
 
     pub is_companion: bool,
     pub ball_cache: BallCache,
+    pub ball_prev_cache: BallCache,
+    pub ball_prev_frame: usize,
+    pub ball_fade_ms: f64,
+    pub ball_fade_total_ms: f64,
+    pub ball_total_frames: usize,
+    pub jelly: ball::JellySpring,
+    pub ball_hop_t: f64,
+    pub ball_stars_t: f64,
+    pub ball_bubble_text: String,
+    pub ball_bubble_t: f64,
+    pub ball_bubble_dur: f64,
+    pub next_auto_clock: f64,
+    pub ball_rng: u64,
+    pub drag_prev_tick: (i32, i32),
+    pub drag_vel: (f32, f32),
     pub ball_cur_key: String,
     pub ball_frame: usize,
     pub ball_acc: f64,
@@ -204,6 +220,7 @@ pub struct Pet {
     pub click_times: Vec<Instant>,
     pub last_shared_seq: u64,
     pub last_done_pulse: u64,
+    pub work_bubble_cd: f64,
 }
 
 impl Pet {
@@ -384,6 +401,21 @@ impl Pet {
             cleaned: false,
             is_companion,
             ball_cache: BallCache::new(),
+            ball_prev_cache: BallCache::new(),
+            ball_prev_frame: 0,
+            ball_fade_ms: 0.0,
+            ball_fade_total_ms: 150.0,
+            ball_total_frames: 1,
+            jelly: ball::JellySpring::default(),
+            ball_hop_t: 0.0,
+            ball_stars_t: -1.0,
+            ball_bubble_text: String::new(),
+            ball_bubble_t: 0.0,
+            ball_bubble_dur: 2.4,
+            next_auto_clock: 3.5,
+            ball_rng: (util::now_unix() as u64) ^ (std::process::id() as u64).wrapping_mul(0x9E3779B97F4A7C15),
+            drag_prev_tick: (sx, sy),
+            drag_vel: (0.0, 0.0),
             ball_cur_key: "idle".to_string(),
             ball_frame: 0,
             ball_acc: 0.0,
@@ -394,6 +426,7 @@ impl Pet {
             click_times: Vec::new(),
             last_shared_seq: 0,
             last_done_pulse: ball::done_pulse(),
+            work_bubble_cd: 20.0,
         })
     }
 
@@ -485,10 +518,8 @@ impl Pet {
     fn recompute_lb(&mut self) {
         if self.is_ball() {
             let px = self.cur_px();
-            let bh = ball::ball_badge_height(px, self.store.settings.ball_badge);
-            let ml = 8;
-            let mt = 8;
-            self.lb = LayoutBox { ml, mt, cw: ml + px + 8, ch: mt + px + bh + 6 };
+            let (ml, mt, cw, ch) = ball::ball_layout(px, self.store.settings.ball_badge);
+            self.lb = LayoutBox { ml, mt, cw, ch };
         } else {
             let mirror = self.compute_mirror();
             self.lb = layout_box(self.store.settings.micro, mirror, self.cur_px());
@@ -637,12 +668,21 @@ impl Pet {
         ball::base_anim_key(self.stale, low, ball::kimi_busy(), auto)
     }
 
-    fn switch_ball_seq(&mut self, key: &str, oneshot: bool) {
-        self.ball_cache.ensure(key);
+    fn switch_ball_seq(&mut self, key: &str, oneshot: bool, reps: u32) {
+        if self.ball_cache.key != key || self.ball_cache.images.is_empty() {
+            std::mem::swap(&mut self.ball_cache, &mut self.ball_prev_cache);
+            self.ball_prev_frame = self.ball_frame;
+            self.ball_cache.ensure(key);
+            self.ball_fade_total_ms = if oneshot { 85.0 } else { 160.0 };
+            self.ball_fade_ms = if self.ball_prev_cache.images.is_empty() { 0.0 } else { self.ball_fade_total_ms };
+        } else {
+            self.ball_fade_ms = 0.0;
+        }
         self.ball_cur_key = key.to_string();
         self.ball_frame = 0;
         self.ball_acc = 0.0;
         self.ball_oneshot = oneshot;
+        self.ball_total_frames = self.ball_cache.len().max(1) * reps.max(1) as usize;
         self.last_key.clear();
     }
 
@@ -653,21 +693,98 @@ impl Pet {
         }
         let target = self.ball_base_key();
         if self.ball_cur_key != target || self.ball_cache.key != target {
-            self.switch_ball_seq(target, false);
+            self.switch_ball_seq(target, false, 1);
         }
     }
 
     fn ball_trigger(&mut self, key: &str) {
-        self.switch_ball_seq(key, true);
-        self.set_timer_interval(16);
+        self.ball_trigger_reps(key, 1);
     }
 
-    fn ball_bob_offset(&self) -> f32 {
-        if self.is_ball() && self.ball_cur_key == "focus" {
-            let amp = (self.cur_px() as f32 * 0.014).max(1.2);
-            (self.ball_bob_clock * 3.2).sin() as f32 * amp
+    fn set_ball_bubble(&mut self, text: &str, dur: f64) {
+        self.ball_bubble_text = text.to_string();
+        self.ball_bubble_dur = dur.max(0.4);
+        self.ball_bubble_t = self.ball_bubble_dur;
+    }
+
+    fn random_bubble(&mut self, choices: &[&str], dur: f64) {
+        let r = ball::next_rand_u64(&mut self.ball_rng) as usize % choices.len();
+        self.set_ball_bubble(choices[r], dur);
+    }
+
+    fn ball_trigger_reps(&mut self, key: &str, reps: u32) {
+        self.switch_ball_seq(key, true, reps);
+        self.set_timer_interval(16);
+        match key {
+            "wobble" => {
+                self.jelly.impulse(2.4, 11.0);
+            }
+            "click" => {
+                self.jelly.impulse(-2.8, 3.5);
+                if self.store.settings.ball_lively {
+                    let r = ball::next_rand_u64(&mut self.ball_rng) % 100;
+                    if r < 45 {
+                        self.random_bubble(&["嘿嘿", "在呢", "痒～", "戳我干嘛"], 1.5);
+                    }
+                }
+            }
+            "double_click" => {
+                self.jelly.impulse(3.2, -4.5);
+                self.ball_stars_t = 0.0;
+            }
+            "angry" => {
+                self.jelly.impulse(-3.0, -11.0);
+                if self.store.settings.ball_lively {
+                    self.set_ball_bubble("哼！", 1.7);
+                }
+            }
+            "celebrate" => {
+                self.ball_stars_t = 0.0;
+                self.ball_hop_t = 0.62;
+                self.jelly.impulse(2.8, 2.0);
+            }
+            "hop" => {
+                self.ball_hop_t = 0.62;
+                self.jelly.impulse(2.8, 2.0);
+            }
+            "sleepy" => {
+                if self.store.settings.ball_lively {
+                    self.set_ball_bubble("z Z", reps as f64 * 1.3);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn ball_fx_state(&self) -> ball::BallFx {
+        let px = self.cur_px() as f32;
+        let mut lift_y = 0.0f32;
+        if self.ball_cur_key == "focus" && !self.ball_oneshot {
+            lift_y += (self.ball_bob_clock * 3.2).sin() as f32 * (px * 0.012).max(1.0);
+        }
+        if self.ball_hop_t > 0.0 {
+            let dur = 0.62f32;
+            let u = (1.0 - self.ball_hop_t as f32 / dur).clamp(0.0, 1.0);
+            lift_y -= 4.0 * u * (1.0 - u) * px * 0.22;
+        }
+        if self.drag && self.drag_moved {
+            lift_y -= px * 0.05;
+        }
+        let bubble = if self.ball_bubble_t > 0.0 && !self.ball_bubble_text.is_empty() {
+            let age = (self.ball_bubble_dur - self.ball_bubble_t).max(0.0) as f32;
+            let a_in = (age / 0.16).clamp(0.0, 1.0);
+            let a_out = (self.ball_bubble_t as f32 / 0.32).clamp(0.0, 1.0);
+            Some((self.ball_bubble_text.clone(), a_in.min(a_out)))
         } else {
-            0.0
+            None
+        };
+        ball::BallFx {
+            sx: self.jelly.sx,
+            sy: self.jelly.sy,
+            lean: self.jelly.lean,
+            lift_y,
+            stars_t: self.ball_stars_t,
+            bubble,
         }
     }
 
@@ -675,14 +792,14 @@ impl Pet {
         let px = self.cur_px();
         let rx = self.lb.ml + px / 2;
         let ry = self.lb.mt + px / 2;
-        let r = (px as f32 * 0.42) as i32;
+        let r = (px as f32 * 0.46) as i32;
         let dx = cx - rx;
         let dy = cy - ry;
         if dx * dx + dy * dy <= r * r {
             return true;
         }
         if self.store.settings.ball_badge && cy >= self.lb.mt + px && cy <= self.lb.ch {
-            let pad = 8;
+            let pad = 10;
             if cx >= self.lb.ml - pad && cx <= self.lb.cw - self.lb.ml + pad {
                 return true;
             }
@@ -700,9 +817,27 @@ impl Pet {
         } else {
             None
         };
-        let bob_y = self.ball_bob_offset();
+        let fx = self.ball_fx_state();
+        let fade_k = if self.ball_fade_ms > 0.0 && self.ball_fade_total_ms > 0.0 {
+            (1.0 - self.ball_fade_ms / self.ball_fade_total_ms).clamp(0.0, 1.0) as f32
+        } else {
+            1.0
+        };
+        let lb = LayoutBox { cw: self.lb.cw, ch: self.lb.ch, ml: self.lb.ml, mt: self.lb.mt };
+        let prev = if fade_k < 0.995 { Some(self.ball_prev_cache.images.as_slice()) } else { None };
         if let Ok(g) = gp::Graphics::from_hdc(self.hdc_mem) {
-            ball::render_ball_frame(&g, &self.ball_cache.images, self.ball_frame, &self.lb, px, badge_txt.as_deref(), bob_y);
+            ball::render_ball_scene(
+                &g,
+                &self.ball_cache.images,
+                self.ball_frame,
+                prev,
+                self.ball_prev_frame,
+                fade_k,
+                &lb,
+                px,
+                badge_txt.as_deref(),
+                &fx,
+            );
             g.flush();
         }
         self.present_dib();
@@ -895,22 +1030,90 @@ impl Pet {
         if self.is_ball() {
             self.ball_bob_clock += dt;
             self.ensure_ball_playback();
-            let len = self.ball_cache.len().max(1);
-            let fps = self.ball_cache.fps;
-            if self.ball_oneshot {
-                if ball::step_once(&mut self.ball_frame, &mut self.ball_acc, dt, fps, len) {
-                    self.ball_oneshot = false;
-                    self.ensure_ball_playback();
-                }
-            } else {
-                ball::step_loop(&mut self.ball_frame, &mut self.ball_acc, dt, fps, len);
+
+            self.ball_fade_ms = (self.ball_fade_ms - dt * 1000.0).max(0.0);
+            if self.ball_fade_ms <= 0.0 && !self.ball_prev_cache.images.is_empty() {
+                self.ball_prev_cache.images.clear();
+                self.ball_prev_cache.ms.clear();
+                self.ball_prev_cache.key.clear();
             }
+
+            let total = self.ball_total_frames.max(self.ball_cache.len()).max(1);
+            let res = ball::step_frames_ms(
+                &mut self.ball_frame,
+                &mut self.ball_acc,
+                dt,
+                &self.ball_cache.ms,
+                total,
+                !self.ball_oneshot,
+            );
+            if self.ball_oneshot && res.finished {
+                self.ball_oneshot = false;
+                self.ball_total_frames = 0;
+                self.ensure_ball_playback();
+            }
+
+            if self.drag && self.drag_moved {
+                let vx = (self.sprite_x - self.drag_prev_tick.0) as f32 / dt.max(0.008) as f32;
+                let vy = (self.sprite_y - self.drag_prev_tick.1) as f32 / dt.max(0.008) as f32;
+                self.drag_vel.0 = self.drag_vel.0 * 0.65 + vx * 0.35;
+                self.drag_vel.1 = self.drag_vel.1 * 0.65 + vy * 0.35;
+            } else {
+                self.drag_vel.0 *= 0.8;
+                self.drag_vel.1 *= 0.8;
+            }
+            self.drag_prev_tick = (self.sprite_x, self.sprite_y);
+
+            let busy_now = ball::kimi_busy() && self.store.settings.ball_auto_state;
+            let (mut tsx, mut tsy, mut tlean) = if self.ball_oneshot {
+                (1.0f32, 1.0f32, 0.0f32)
+            } else {
+                let breath_amp = if busy_now { 0.018 } else { 0.026 };
+                let rate = if busy_now { 4.4 } else { 2.3 };
+                let b = (self.ball_bob_clock * rate).sin() as f32 * breath_amp;
+                (1.0 - b * 0.75, 1.0 + b, 0.0)
+            };
+            if self.drag && self.drag_moved {
+                tlean = (self.drag_vel.0 / 1900.0).clamp(-0.24, 0.24) as f32;
+                let st = 1.0 + ((self.drag_vel.1.abs() / 3200.0).clamp(0.0, 0.22) as f32);
+                tsy = tsy * st;
+                tsx = tsx / st.sqrt();
+            }
+            self.jelly.update(dt, tsx, tsy, tlean);
+
+            if self.ball_hop_t > 0.0 {
+                self.ball_hop_t = (self.ball_hop_t - dt).max(0.0);
+                if self.ball_hop_t == 0.0 {
+                    self.jelly.impulse(-2.8, 0.0);
+                }
+            }
+            if self.ball_stars_t >= 0.0 {
+                self.ball_stars_t += dt / 1.35;
+                if self.ball_stars_t >= 1.0 {
+                    self.ball_stars_t = -1.0;
+                }
+            }
+            if self.ball_bubble_t > 0.0 {
+                self.ball_bubble_t = (self.ball_bubble_t - dt).max(0.0);
+            }
+            self.work_bubble_cd = (self.work_bubble_cd - dt).max(0.0);
 
             let pulse = ball::done_pulse();
             if pulse != self.last_done_pulse {
                 self.last_done_pulse = pulse;
-                if self.store.settings.ball_auto_state && !self.ball_oneshot {
-                    self.ball_trigger("double_click");
+                if self.store.settings.ball_auto_state {
+                    self.ball_trigger("celebrate");
+                    if self.store.settings.ball_lively {
+                        self.random_bubble(&["搞定！", "完成啦", "好耶"], 2.2);
+                    }
+                }
+            }
+
+            if busy_now && self.work_bubble_cd <= 0.0 && !self.ball_oneshot && self.store.settings.ball_lively {
+                self.work_bubble_cd = 22.0 + (ball::next_rand_u64(&mut self.ball_rng) % 15) as f64;
+                let r = ball::next_rand_u64(&mut self.ball_rng) % 100;
+                if r < 40 {
+                    self.random_bubble(&["专注干活中", "思考ing", "认真工作中"], 2.4);
                 }
             }
 
@@ -924,6 +1127,37 @@ impl Pet {
                         self.ball_trigger("angry");
                     } else {
                         self.ball_trigger("click");
+                    }
+                }
+            }
+
+            if self.store.settings.ball_lively && !self.ball_oneshot && !self.drag && self.pending_click_at.is_none() {
+                if self.next_auto_clock <= self.ball_bob_clock - 30.0 {
+                    self.next_auto_clock = self.ball_bob_clock + 2.5;
+                }
+                if self.ball_bob_clock >= self.next_auto_clock {
+                    self.next_auto_clock = self.ball_bob_clock + 7.0 + (ball::next_rand_u64(&mut self.ball_rng) % 70) as f64 / 10.0;
+                    match ball::pick_auto(&mut self.ball_rng, busy_now) {
+                        ball::AutoAction::Wobble => {
+                            self.ball_trigger("wobble");
+                            if !busy_now && ball::next_rand_u64(&mut self.ball_rng) % 100 < 35 {
+                                self.random_bubble(&["摇一摇", "舒展一下", "扭一扭"], 2.0);
+                            }
+                        }
+                        ball::AutoAction::Hop => {
+                            self.ball_trigger("hop");
+                        }
+                        ball::AutoAction::Sparkle => {
+                            self.ball_trigger("celebrate");
+                            self.random_bubble(&["好耶", "闪亮一下", "给你小星星"], 2.2);
+                        }
+                        ball::AutoAction::Sleepy => {
+                            self.ball_trigger_reps("sleepy", 2);
+                        }
+                        ball::AutoAction::Nod => {
+                            self.ball_trigger_reps("idle_alt", 1);
+                            self.random_bubble(&["发个呆", "看看风景", "冒个泡"], 2.0);
+                        }
                     }
                 }
             }
@@ -1044,6 +1278,9 @@ impl Pet {
         self.sound.play_hit(self.store.settings.volume);
         if self.is_ball() && !self.ball_oneshot {
             self.ball_trigger("angry");
+            if self.store.settings.ball_lively {
+                self.set_ball_bubble("又扣额度…", 1.8);
+            }
         }
     }
 
@@ -1345,8 +1582,9 @@ impl Pet {
             self.menu_item(bp, CMD_COMPANION_TOGGLE, "同屏陪伴蓝球（立绘 + 蓝球同框）", is_companion_open(), true);
             self.menu_item(bp, CMD_BALL_BADGE, "蓝球下方显示额度小标签", s.ball_badge, true);
             self.menu_item(bp, CMD_BALL_AUTO, "联动 Kimi Code（干活眯眼 / 完成小动作）", s.ball_auto_state, true);
+            self.menu_item(bp, CMD_BALL_LIVELY, "蓝球自主小动作、果冻回弹与碎碎念气泡", s.ball_lively, true);
             self.sep(bp);
-            self.menu_item(bp, CMD_BALL_PLAY, "让蓝球做一个互动动作", false, is_companion_open() || is_b);
+            self.menu_item(bp, CMD_BALL_PLAY, "让蓝球表演一个动作", false, is_companion_open() || is_b);
             self.menu_popup(root, bp, "蓝球与陪伴", true);
 
             let sz = CreatePopupMenu().unwrap_or_default();
@@ -1492,9 +1730,15 @@ impl Pet {
                 self.last_key.clear();
                 self.store.save();
             }
+            CMD_BALL_LIVELY => {
+                self.store.settings.ball_lively = !self.store.settings.ball_lively;
+                self.next_auto_clock = self.ball_bob_clock + 2.0;
+                self.last_key.clear();
+                self.store.save();
+            }
             CMD_BALL_PLAY => {
                 if self.is_ball() {
-                    self.ball_trigger("click");
+                    self.trigger_showcase();
                 } else if let Some(h) = companion_hwnd_opt() {
                     unsafe { let _ = PostMessageW(Some(h), WM_BALL_TRIGGER, WPARAM(0), LPARAM(0)); }
                 }
@@ -1580,10 +1824,22 @@ impl Pet {
         }
     }
 
+    fn trigger_showcase(&mut self) {
+        let pick = ball::next_rand_u64(&mut self.ball_rng) % 4;
+        match pick {
+            0 => self.ball_trigger("wobble"),
+            1 => self.ball_trigger("hop"),
+            2 => self.ball_trigger("celebrate"),
+            _ => self.ball_trigger("double_click"),
+        }
+        self.render_and_push();
+    }
+
     fn show_companion_menu(&mut self) {
         unsafe {
             let root = CreatePopupMenu().unwrap_or_default();
-            self.menu_item(root, CMD_BALL_PLAY, "做一个互动动作", false, true);
+            self.menu_item(root, CMD_BALL_PLAY, "让蓝球表演一个动作", false, true);
+            self.menu_item(root, CMD_BALL_LIVELY, "蓝球自主小动作与气泡", self.store.settings.ball_lively, true);
             self.menu_item(root, CMD_BALL_BADGE, "显示蓝球额度小标签", self.store.settings.ball_badge, true);
             self.sep(root);
             let sz = CreatePopupMenu().unwrap_or_default();
@@ -1771,6 +2027,9 @@ impl Pet {
             WM_LBUTTONUP => {
                 if self.drag {
                     let was_click = !self.drag_moved;
+                    if self.is_ball() && !was_click {
+                        self.jelly.impulse(-3.4, 0.0);
+                    }
                     self.drag = false;
                     unsafe { let _ = ReleaseCapture(); }
                     if self.store.settings.corner != "free" && self.drag_moved && !self.is_companion && !self.is_ball() {
@@ -1811,7 +2070,7 @@ impl Pet {
             }
             WM_BALL_TRIGGER => {
                 if self.is_ball() {
-                    self.ball_trigger("double_click");
+                    self.trigger_showcase();
                 }
                 Some(LRESULT(0))
             }

@@ -311,7 +311,42 @@ impl Graphics {
     }
 
     pub fn draw_image_points(&self, img: &Image, pts: [PointF; 3]) {
+        self.draw_image_points_alpha(img, pts, 1.0);
+    }
+
+    pub fn draw_image_points_alpha(&self, img: &Image, pts: [PointF; 3], alpha: f32) {
         unsafe {
+            if alpha <= 0.0 {
+                return;
+            }
+            if alpha >= 0.999 {
+                let _ = GdipDrawImagePointsRect(
+                    self.g,
+                    img.ptr as *mut GpImage,
+                    pts.as_ptr(),
+                    3,
+                    0.0,
+                    0.0,
+                    img.width() as f32,
+                    img.height() as f32,
+                    UnitPixel,
+                    ptr::null(),
+                    0,
+                    ptr::null_mut(),
+                );
+                return;
+            }
+            let mut ia: *mut GpImageAttributes = ptr::null_mut();
+            if GdipCreateImageAttributes(&mut ia).0 != 0 || ia.is_null() {
+                return;
+            }
+            let mut cm = ColorMatrix { m: [0.0; 25] };
+            cm.m[0] = 1.0;
+            cm.m[6] = 1.0;
+            cm.m[12] = 1.0;
+            cm.m[18] = alpha.clamp(0.0, 1.0);
+            cm.m[24] = 1.0;
+            let _ = GdipSetImageAttributesColorMatrix(ia, ColorAdjustTypeDefault, true, &cm, ptr::null(), ColorMatrixFlagsDefault);
             let _ = GdipDrawImagePointsRect(
                 self.g,
                 img.ptr as *mut GpImage,
@@ -322,10 +357,11 @@ impl Graphics {
                 img.width() as f32,
                 img.height() as f32,
                 UnitPixel,
-                ptr::null(),
+                ia,
                 0,
                 ptr::null_mut(),
             );
+            let _ = GdipDisposeImageAttributes(ia);
         }
     }
 

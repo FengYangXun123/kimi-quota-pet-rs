@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Once;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Graphics::GdiPlus::RectF;
+use windows::Win32::Graphics::GdiPlus::{PointF, RectF};
 
 use crate::ball_assets;
 use crate::gp::{self, Font, FontFamily, Graphics, Path as GpPath, StringFormat, draw_text_in_rect, measure_text, argb};
@@ -13,13 +13,13 @@ use crate::util;
 
 pub struct BallCache {
     pub key: String,
-    pub fps: f32,
     pub images: Vec<gp::Image>,
+    pub ms: Vec<u32>,
 }
 
 impl BallCache {
     pub fn new() -> Self {
-        Self { key: String::new(), fps: 24.0, images: Vec::new() }
+        Self { key: String::new(), images: Vec::new(), ms: Vec::new() }
     }
 
     pub fn ensure(&mut self, key: &str) {
@@ -36,7 +36,11 @@ impl BallCache {
             if !imgs.is_empty() {
                 self.images = imgs;
                 self.key = key.to_string();
-                self.fps = seq.fps.max(1.0);
+                self.ms = if seq.ms.len() == seq.frames.len() {
+                    seq.ms.to_vec()
+                } else {
+                    vec![1000 / 24; seq.frames.len()]
+                };
             }
         }
     }
@@ -44,50 +48,165 @@ impl BallCache {
     pub fn len(&self) -> usize {
         self.images.len()
     }
+
+    pub fn frame_ms(&self, frame: usize) -> f64 {
+        if self.ms.is_empty() {
+            return 1000.0 / 24.0;
+        }
+        self.ms[frame % self.ms.len()] as f64
+    }
 }
 
-pub fn step_loop(frame: &mut usize, acc: &mut f64, dt: f64, fps: f32, len: usize) -> bool {
-    if len == 0 {
-        *frame = 0;
-        *acc = 0.0;
-        return false;
-    }
-    if *frame >= len {
-        *frame = 0;
-    }
-    let step_dur = 1.0 / fps.max(1.0) as f64;
-    *acc += dt.max(0.0).min(0.25);
-    let mut changed = false;
-    let mut guard = 0;
-    while *acc + 1e-9 >= step_dur && guard < 16 {
-        *acc = (*acc - step_dur).max(0.0);
-        *frame = (*frame + 1) % len;
-        changed = true;
-        guard += 1;
-    }
-    changed
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct StepResult {
+    pub changed: bool,
+    pub finished: bool,
 }
 
-pub fn step_once(frame: &mut usize, acc: &mut f64, dt: f64, fps: f32, len: usize) -> bool {
-    if len == 0 {
-        return true;
+/// Advances a frame cursor using per-frame millisecond durations.
+/// When `loop_mode` is true, wraps modulo `total_frames`. Otherwise stops at `total_frames - 1`
+/// and sets `finished = true` once `total_frames` frames have elapsed.
+pub fn step_frames_ms(
+    frame: &mut usize,
+    acc_ms: &mut f64,
+    dt_s: f64,
+    ms: &[u32],
+    total_frames: usize,
+    loop_mode: bool,
+) -> StepResult {
+    let len = ms.len().max(1);
+    if total_frames == 0 {
+        *frame = 0;
+        *acc_ms = 0.0;
+        return StepResult { changed: false, finished: true };
     }
-    let step_dur = 1.0 / fps.max(1.0) as f64;
-    *acc += dt.max(0.0).min(0.25);
-    let mut finished = false;
+    if *frame >= total_frames {
+        *frame = if loop_mode { 0 } else { total_frames - 1 };
+    }
+    *acc_ms += dt_s.clamp(0.0, 0.25) * 1000.0;
+    let mut res = StepResult::default();
     let mut guard = 0;
-    while *acc + 1e-9 >= step_dur && guard < 16 {
-        *acc = (*acc - step_dur).max(0.0);
-        *frame += 1;
-        guard += 1;
-        if *frame >= len {
-            *frame = len - 1;
-            finished = true;
-            *acc = 0.0;
+    loop {
+        let cur_ms = ms[(*frame % len).min(len - 1)].max(8) as f64;
+        if *acc_ms + 1e-6 < cur_ms || guard >= 24 {
             break;
         }
+        *acc_ms = (*acc_ms - cur_ms).max(0.0);
+        *frame += 1;
+        res.changed = true;
+        guard += 1;
+        if *frame >= total_frames {
+            if loop_mode {
+                *frame %= total_frames;
+            } else {
+                *frame = total_frames - 1;
+                *acc_ms = 0.0;
+                res.finished = true;
+                break;
+            }
+        }
     }
-    finished
+    res
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct JellySpring {
+    pub sx: f32,
+    pub sy: f32,
+    pub vx: f32,
+    pub vy: f32,
+    pub lean: f32,
+    pub vlean: f32,
+}
+
+impl Default for JellySpring {
+    fn default() -> Self {
+        Self { sx: 1.0, sy: 1.0, vx: 0.0, vy: 0.0, lean: 0.0, vlean: 0.0 }
+    }
+}
+
+impl JellySpring {
+    pub fn impulse(&mut self, vy_imp: f32, lean_imp: f32) {
+        self.vy += vy_imp;
+        self.vlean += lean_imp;
+    }
+
+    pub fn update(&mut self, dt: f64, target_sx: f32, target_sy: f32, target_lean: f32) {
+        let dt = dt.clamp(0.0, 0.08);
+        if dt <= 0.0 {
+            return;
+        }
+        let steps = ((dt / (1.0 / 240.0)).ceil() as usize).clamp(1, 32);
+        let h = (dt / steps as f64) as f32;
+        let w = 25.0f32;
+        let z = 0.36f32;
+        let wl = 20.0f32;
+        let zl = 0.45f32;
+        for _ in 0..steps {
+            let ax = w * w * (target_sx - self.sx) - 2.0 * z * w * self.vx;
+            let ay = w * w * (target_sy - self.sy) - 2.0 * z * w * self.vy;
+            self.vx += ax * h;
+            self.vy += ay * h;
+            self.sx += self.vx * h;
+            self.sy += self.vy * h;
+            let al = wl * wl * (target_lean - self.lean) - 2.0 * zl * wl * self.vlean;
+            self.vlean += al * h;
+            self.lean += self.vlean * h;
+        }
+        self.sx = self.sx.clamp(0.68, 1.38);
+        self.sy = self.sy.clamp(0.68, 1.38);
+        self.lean = self.lean.clamp(-0.30, 0.30);
+        if !self.sx.is_finite() || !self.sy.is_finite() {
+            self.sx = 1.0;
+            self.sy = 1.0;
+            self.vx = 0.0;
+            self.vy = 0.0;
+        }
+        if !self.lean.is_finite() {
+            self.lean = 0.0;
+            self.vlean = 0.0;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoAction {
+    Wobble,
+    Hop,
+    Sleepy,
+    Sparkle,
+    Nod,
+}
+
+pub fn next_rand_u64(seed: &mut u64) -> u64 {
+    if *seed == 0 {
+        *seed = 0x9E3779B97F4A7C15;
+    }
+    let mut x = *seed;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *seed = x;
+    x
+}
+
+pub fn pick_auto(seed: &mut u64, busy: bool) -> AutoAction {
+    let r = (next_rand_u64(seed) % 100) as u32;
+    if busy {
+        return match r {
+            0..=44 => AutoAction.Nod,
+            45..=69 => AutoAction.Wobble,
+            70..=94 => AutoAction.Sparkle,
+            _ => AutoAction.Sleepy,
+        };
+    }
+    match r {
+        0..=27 => AutoAction.Wobble,
+        28..=52 => AutoAction.Hop,
+        53..=70 => AutoAction.Sparkle,
+        71..=87 => AutoAction.Sleepy,
+        _ => AutoAction.Nod,
+    }
 }
 
 pub fn base_anim_key(stale: bool, low_quota: bool, busy: bool, auto_state: bool) -> &'static str {
@@ -110,6 +229,15 @@ pub fn ball_badge_height(px: i32, show_badge: bool) -> i32 {
     }
 }
 
+/// Transparent margins around the nominal `px × px` sprite box.
+/// Returns `(ml, mt, cw, ch)`; the nominal sprite origin stays at `(lb.ml, lb.mt)`.
+pub fn ball_layout(px: i32, show_badge: bool) -> (i32, i32, i32, i32) {
+    let ml = (px as f32 * 0.24).round() as i32 + 10;
+    let mt = (px as f32 * 0.36).round() as i32 + 10;
+    let bh = ball_badge_height(px, show_badge);
+    (ml, mt, ml * 2 + px, mt + px + bh + 8)
+}
+
 pub fn ball_badge_text(reading: Option<&Reading>, stale: bool) -> String {
     if stale {
         return "离线".into();
@@ -125,21 +253,132 @@ pub fn ball_badge_text(reading: Option<&Reading>, stale: bool) -> String {
     }
 }
 
-pub fn render_ball_frame(
+pub struct BallFx {
+    pub sx: f32,
+    pub sy: f32,
+    pub lean: f32,
+    pub lift_y: f32,
+    pub stars_t: f64,
+    pub bubble: Option<(String, f32)>,
+}
+
+impl Default for BallFx {
+    fn default() -> Self {
+        Self { sx: 1.0, sy: 1.0, lean: 0.0, lift_y: 0.0, stars_t: -1.0, bubble: None }
+    }
+}
+
+fn draw_sparkle(g: &Graphics, cx: f32, cy: f32, r: f32, alpha: f32) {
+    let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+    if a == 0 || r < 1.0 {
+        return;
+    }
+    g.fill_ellipse(argb(a / 3, 255, 214, 90), cx - r * 1.35, cy - r * 1.35, r * 2.7, r * 2.7);
+    g.fill_ellipse(argb(a, 255, 206, 56), cx - r, cy - r * 0.24, r * 2.0, r * 0.48);
+    g.fill_ellipse(argb(a, 255, 206, 56), cx - r * 0.24, cy - r, r * 0.48, r * 2.0);
+    g.fill_ellipse(argb(a, 255, 252, 228), cx - r * 0.34, cy - r * 0.34, r * 0.68, r * 0.68);
+}
+
+fn draw_bubble(g: &Graphics, lb: &LayoutBox, px: i32, text: &str, alpha: f32) {
+    let a = alpha.clamp(0.0, 1.0);
+    if a < 0.02 || text.is_empty() {
+        return;
+    }
+    let fam = FontFamily::new("Microsoft YaHei");
+    let fmt = StringFormat::typographic_center();
+    let scale = (px as f32 / 150.0).clamp(0.75, 1.25);
+    let bh = (px as f32 * 0.155).clamp(21.0, 28.0);
+    let mut em = (12.0 * scale).max(9.5);
+    let max_pw = (lb.cw as f32 - 8.0).max(90.0);
+    let mut probe = Font::new(&fam, em, true);
+    let mut tw = measure_text(g, text, &probe, &fmt).0;
+    while em > 8.0 && tw + 18.0 > max_pw {
+        em -= 0.6;
+        probe = Font::new(&fam, em, true);
+        tw = measure_text(g, text, &probe, &fmt).0;
+    }
+    let font = Font::new(&fam, em, true);
+    let pw = (tw + 20.0).clamp(bh, max_pw);
+    let x = (lb.cw as f32 - pw) / 2.0;
+    let y_b = lb.mt as f32 - 9.0;
+    let y = (y_b - bh).max(1.0);
+    let pill = GpPath::pill(x, y, pw, bh);
+    g.fill_path(argb((232.0 * a) as u8, 24, 52, 96), &pill);
+    g.draw_path(argb((205.0 * a) as u8, 130, 200, 255), 1.2, true, &pill);
+    let cx = lb.cw as f32 * 0.5;
+    g.fill_ellipse(argb((215.0 * a) as u8, 45, 95, 150), cx - 3.2, y_b + 2.2, 6.4, 6.4);
+    g.fill_ellipse(argb((170.0 * a) as u8, 75, 135, 195), cx - 1.8, y_b + 9.5, 3.6, 3.6);
+    draw_text_in_rect(
+        g,
+        text,
+        &font,
+        argb((255.0 * a) as u8, 245, 252, 255),
+        RectF { X: x, Y: y - 1.0, Width: pw, Height: bh + 2.0 },
+        &fmt,
+    );
+}
+
+pub fn render_ball_scene(
     g: &Graphics,
-    images: &[gp::Image],
+    cur: &[gp::Image],
     frame: usize,
+    prev: Option<&[gp::Image]>,
+    prev_frame: usize,
+    fade_k: f32,
     lb: &LayoutBox,
     px: i32,
     badge_text: Option<&str>,
-    bob_y: f32,
+    fx: &BallFx,
 ) {
     g.clear(0);
     g.set_quality();
-    if !images.is_empty() {
-        let im = &images[frame.min(images.len() - 1)];
-        g.draw_image_rect_f(im, lb.ml as f32, lb.mt as f32 + bob_y, px as f32, px as f32);
+    let cx = lb.ml as f32 + px as f32 * 0.5;
+    let bottom = lb.mt as f32 + px as f32 + fx.lift_y;
+    let dw = px as f32 * fx.sx;
+    let dh = px as f32 * fx.sy;
+    let x0 = cx - dw * 0.5;
+    let y_top = bottom - dh;
+    let lean_px = fx.lean * px as f32;
+    let pts = [
+        PointF { X: x0 + lean_px, Y: y_top },
+        PointF { X: x0 + dw + lean_px, Y: y_top },
+        PointF { X: x0, Y: bottom },
+    ];
+    if fade_k < 0.995 {
+        if let Some(pimgs) = prev {
+            if !pimgs.is_empty() {
+                let pim = &pimgs[prev_frame % pimgs.len()];
+                g.draw_image_points(pim, pts);
+            }
+        }
+        if !cur.is_empty() {
+            let im = &cur[frame % cur.len()];
+            g.draw_image_points_alpha(im, pts, fade_k);
+        }
+    } else if !cur.is_empty() {
+        let im = &cur[frame % cur.len()];
+        g.draw_image_points(im, pts);
     }
+
+    if fx.stars_t >= 0.0 && fx.stars_t < 1.0 {
+        let env = (std::f64::consts::PI * fx.stars_t).sin() as f32;
+        let center_y = bottom - dh * 0.62;
+        let angles = [-162.0f32, -132.0, -104.0, -76.0, -48.0, -18.0];
+        for (i, deg) in angles.iter().enumerate() {
+            let rad = deg.to_radians();
+            let spread = 1.0 + 0.22 * fx.stars_t as f32;
+            let sx = cx + rad.cos() * px as f32 * 0.56 * spread;
+            let sy = center_y + rad.sin() * px as f32 * 0.48 * spread;
+            let tw = (((fx.stars_t * 9.0 + i as f64 * 1.7).sin()).abs() as f32 * 0.45 + 0.55).max(0.25);
+            let r = px as f32 * (0.048 + 0.012 * (i % 3) as f32) * env * tw;
+            draw_sparkle(g, sx, sy, r, env * tw);
+        }
+    }
+
+    if let Some((text, a)) = &fx.bubble {
+        draw_bubble(g, lb, px, text, *a);
+    }
+
     if let Some(text) = badge_text {
         let bh = ball_badge_height(px, true).max(16) as f32;
         let max_pw = (lb.cw as f32 - 6.0).max(64.0);
@@ -287,29 +526,79 @@ mod tests {
     use super::*;
 
     #[test]
-    fn loop_cursor_wraps_and_keeps_phase() {
+    fn non_uniform_ms_cursor_advances_by_table() {
+        let ms = [20u32, 20, 100, 300];
         let mut f = 0usize;
         let mut acc = 0.0;
-        // 24fps -> step is 1/24s; advance by 3/24s at once
-        let changed = step_loop(&mut f, &mut acc, 3.0 / 24.0, 24.0, 5);
-        assert!(changed);
-        assert_eq!(f, 3);
-        step_loop(&mut f, &mut acc, 3.0 / 24.0, 24.0, 5);
+        let r1 = step_frames_ms(&mut f, &mut acc, 0.025, &ms, 4, true);
+        assert!(r1.changed);
         assert_eq!(f, 1);
-        assert!(acc.abs() < 1e-6);
+        let r2 = step_frames_ms(&mut f, &mut acc, 0.025, &ms, 4, true);
+        assert!(r2.changed);
+        assert_eq!(f, 2);
+        // Frame 2 needs 100ms, 25ms more not enough yet
+        let r3 = step_frames_ms(&mut f, &mut acc, 0.025, &ms, 4, true);
+        assert!(!r3.changed);
+        assert_eq!(f, 2);
+        // add 60ms -> total acc ~70ms <100ms still stays, then +40ms crosses
+        let r4 = step_frames_ms(&mut f, &mut acc, 0.06, &ms, 4, true);
+        assert!(!r4.changed);
+        let r5 = step_frames_ms(&mut f, &mut acc, 0.04, &ms, 4, true);
+        assert!(r5.changed);
+        assert_eq!(f, 3);
     }
 
     #[test]
-    fn oneshot_cursor_stops_at_last_frame() {
+    fn oneshot_stops_at_last_and_reports_finished() {
+        let ms = [50u32, 50, 50];
         let mut f = 0usize;
         let mut acc = 0.0;
         let mut done = false;
-        for _ in 0..10 {
-            done = step_once(&mut f, &mut acc, 1.0 / 10.0, 10.0, 4);
-            if done { break; }
+        for _ in 0..20 {
+            let r = step_frames_ms(&mut f, &mut acc, 0.05, &ms, 3, false);
+            if r.finished {
+                done = true;
+                break;
+            }
         }
         assert!(done);
-        assert_eq!(f, 3);
+        assert_eq!(f, 2);
+    }
+
+    #[test]
+    fn jelly_spring_impulse_rebounds_and_settles() {
+        let mut j = JellySpring::default();
+        j.impulse(-3.5, 2.0);
+        j.update(1.0 / 60.0, 1.0, 1.0, 0.0);
+        assert!(j.sy < 0.99 || j.sx != 1.0);
+        for _ in 0..360 {
+            j.update(1.0 / 120.0, 1.0, 1.0, 0.0);
+        }
+        assert!((j.sx - 1.0).abs() < 0.01, "sx={}", j.sx);
+        assert!((j.sy - 1.0).abs() < 0.01, "sy={}", j.sy);
+        assert!(j.lean.abs() < 0.01);
+        j.impulse(100.0, 50.0);
+        for _ in 0..120 {
+            j.update(1.0 / 60.0, 1.0, 1.0, 0.0);
+        }
+        assert!(j.sx >= 0.68 && j.sx <= 1.38);
+        assert!(j.sy >= 0.68 && j.sy <= 1.38);
+    }
+
+    #[test]
+    fn auto_picker_is_varied_and_bounded() {
+        let mut seed = 12345u64;
+        let mut seen = [false; 5];
+        for _ in 0..200 {
+            match pick_auto(&mut seed, false) {
+                AutoAction.Wobble => seen[0] = true,
+                AutoAction.Hop => seen[1] = true,
+                AutoAction.Sleepy => seen[2] = true,
+                AutoAction.Sparkle => seen[3] = true,
+                AutoAction.Nod => seen[4] = true,
+            }
+        }
+        assert!(seen.iter().all(|v| *v));
     }
 
     #[test]
@@ -330,11 +619,15 @@ mod tests {
     }
 
     #[test]
-    fn embedded_sequences_exist() {
-        for key in ["idle", "idle_alt", "focus", "click", "double_click", "angry", "idle_red", "idle_gray"] {
+    fn embedded_sequences_exist_and_ms_match() {
+        for key in [
+            "idle", "idle_alt", "focus", "click", "double_click", "angry", "idle_red", "idle_gray",
+            "wobble", "hop", "celebrate", "sleepy",
+        ] {
             let s = ball_assets::find_seq(key).expect("sequence must exist");
             assert!(!s.frames.is_empty());
-            assert!(s.fps >= 1.0);
+            assert_eq!(s.ms.len(), s.frames.len(), "ms length mismatch for {key}");
+            assert!(s.ms.iter().all(|m| *m >= 10));
         }
     }
 }
